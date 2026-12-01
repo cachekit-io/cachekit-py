@@ -508,6 +508,9 @@ Hosted runners come with other CPU models too: in a run of an earlier commit, an
 
 The canonical CacheKit Python docs are at [docs.cachekit.io](https://docs.cachekit.io/python/quickstart/):
 
+> [!NOTE]
+> docs.cachekit.io is not live yet, so the site links below do not resolve. Until it is, start with the guides [in this repository](#in-this-repository).
+
 - [Python Quickstart](https://docs.cachekit.io/python/quickstart/)
 - Guides: [Caching DataFrames and Arrays](https://docs.cachekit.io/python/guides/data-science/) · [Caching in a FastAPI App](https://docs.cachekit.io/python/guides/fastapi/)
 - Reference: [Backends](https://docs.cachekit.io/python/reference/backends/) · [Configuration](https://docs.cachekit.io/python/reference/configuration/) · [Decorators](https://docs.cachekit.io/python/reference/decorators/) · [Deployment](https://docs.cachekit.io/python/reference/deployment/) · [Metrics](https://docs.cachekit.io/python/reference/metrics/) · [Reliability](https://docs.cachekit.io/python/reference/reliability/) · [Serializers](https://docs.cachekit.io/python/reference/serializers/)
