@@ -23,7 +23,7 @@ class S3BackendConfig(BaseBackendConfig):
             location only: it does not change the cache key.
         endpoint_url: Endpoint of an S3-compatible store. Optional: without it the client
             addresses AWS S3.
-        region: Region of the bucket. Optional: without it boto3 looks for one in ``AWS_REGION``,
+        region: Region of the bucket. Optional: without it boto3 looks for one in
             ``AWS_DEFAULT_REGION`` and the shared config file.
         timeout: Seconds to wait for the server to connect, and between bytes of a response.
 
@@ -88,6 +88,12 @@ class S3BackendConfig(BaseBackendConfig):
         if len(v.encode("utf-8")) > MAX_PREFIX_BYTES:
             raise ValueError(f"prefix must be at most {MAX_PREFIX_BYTES} bytes of UTF-8")
         return v
+
+    @field_validator("endpoint_url", "region", mode="before")
+    @classmethod
+    def empty_is_unset(cls, v: object) -> object:
+        """An empty value, as an environment variable set to nothing gives, means unset."""
+        return None if isinstance(v, str) and not v.strip() else v
 
     @field_validator("endpoint_url", mode="after")
     @classmethod

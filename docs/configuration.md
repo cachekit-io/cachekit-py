@@ -297,7 +297,7 @@ CACHEKIT_S3_BUCKET=my-cache-bucket
 # Object-key prefix, used verbatim (default: "", the bucket root). A storage location only
 CACHEKIT_S3_PREFIX=cachekit/
 
-# Region of the bucket (default: none; boto3 looks for AWS_REGION, AWS_DEFAULT_REGION, the shared config file)
+# Region of the bucket (default: none; boto3 looks for AWS_DEFAULT_REGION, then the shared config file)
 CACHEKIT_S3_REGION=eu-west-2
 
 # Endpoint of an S3-compatible store (default: none, AWS S3)

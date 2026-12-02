@@ -48,7 +48,17 @@ class TestS3BackendConfig:
     def test_longest_prefix_is_accepted(self) -> None:
         assert len(S3BackendConfig(bucket="cache-bucket", prefix="x" * MAX_PREFIX_BYTES).prefix) == MAX_PREFIX_BYTES
 
-    @pytest.mark.parametrize("endpoint_url", ["", "s3.example.com", "ftp://s3.example.com"])
+    def test_empty_endpoint_url_and_region_mean_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A variable set to nothing, as a compose file gives for an unset one, must not fail or reach boto3."""
+        monkeypatch.setenv("CACHEKIT_S3_BUCKET", "env-bucket")
+        monkeypatch.setenv("CACHEKIT_S3_ENDPOINT_URL", "")
+        monkeypatch.setenv("CACHEKIT_S3_REGION", " ")
+
+        config = S3BackendConfig.from_env()
+
+        assert (config.endpoint_url, config.region) == (None, None)
+
+    @pytest.mark.parametrize("endpoint_url", ["s3.example.com", "ftp://s3.example.com"])
     def test_endpoint_url_needs_an_http_scheme(self, endpoint_url: str) -> None:
         with pytest.raises(ValidationError):
             S3BackendConfig(bucket="cache-bucket", endpoint_url=endpoint_url)

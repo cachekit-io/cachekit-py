@@ -202,6 +202,10 @@ class TestObjectFormat:
         assert (plain.get("k"), prefixed.get("k")) == (b"plain", b"prefixed")
 
 
+# What a miss is, exactly: no other falsy value will do.
+_MISS: dict[str, Any] = {"get": None, "exists": False}
+
+
 class TestExpiry:
     @pytest.mark.parametrize("read", ["get", "exists"])
     def test_expired_entry_is_a_miss_and_stays_in_the_bucket(self, backend: Any, admin: Any, bucket: str, read: str) -> None:
@@ -212,7 +216,7 @@ class TestExpiry:
 
         time.sleep(1.1)
 
-        assert not getattr(backend, read)("k")
+        assert getattr(backend, read)("k") is _MISS[read]
         assert _body(admin, bucket, name) == stored  # no read deletes: the lifecycle rule does
 
     @pytest.mark.parametrize("body", [b"", b"CK", b"not a cachekit entry at all"], ids=["empty", "truncated", "bad-magic"])
@@ -224,7 +228,7 @@ class TestExpiry:
         (name,) = _names(admin, bucket)
         admin.put_object(Bucket=bucket, Key=name, Body=body)
 
-        assert not getattr(backend, read)("k")
+        assert getattr(backend, read)("k") is _MISS[read]
         assert _body(admin, bucket, name) == body
 
     @pytest.mark.parametrize("read", ["get", "exists"])
@@ -234,7 +238,7 @@ class TestExpiry:
         flagged = b"CK\x01\x00\x00\x01" + b"\x00" * 8 + b"transformed"
         admin.put_object(Bucket=bucket, Key=name, Body=flagged)
 
-        assert not getattr(backend, read)("k")
+        assert getattr(backend, read)("k") is _MISS[read]
         assert _body(admin, bucket, name) == flagged
 
 
