@@ -41,7 +41,7 @@ class TestS3BackendConfig:
             S3BackendConfig(bucket=bucket)
 
     @pytest.mark.parametrize("prefix", ["a\nb", "a\rb", "x" * (MAX_PREFIX_BYTES + 1), "é" * (MAX_PREFIX_BYTES // 2 + 1)])
-    def test_prefix_s3_would_refuse_is_rejected(self, prefix: str) -> None:
+    def test_prefix_with_a_line_break_or_too_long_is_rejected(self, prefix: str) -> None:
         with pytest.raises(ValidationError):
             S3BackendConfig(bucket="cache-bucket", prefix=prefix)
 

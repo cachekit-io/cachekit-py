@@ -114,9 +114,9 @@ class S3Backend:
     def _read(self, operation: str, key: str, header_only: bool) -> bytes | None:
         """Download the key's entry in one request, or its header alone; None for a miss.
 
-        An expired or corrupt entry is a miss and stays where it is. S3 has no delete that is
-        conditional on the version a read saw, so removing it could remove an entry a writer
-        stored in between.
+        An expired or corrupt entry is a miss and stays where it is. Removing it safely needs a
+        delete that is conditional on the object the read saw, and not every S3-compatible store
+        honours one: an unconditional delete could remove an entry a writer stored in between.
 
         Raises:
             BackendError: If the request fails for any reason but the object being absent.
@@ -180,8 +180,9 @@ class S3Backend:
             key: Cache key to delete.
 
         Returns:
-            True on every successful delete, whether or not the key existed: S3's DeleteObject
-            answers the same for both.
+            True whenever the key is gone afterwards, whether or not it existed: S3's
+            DeleteObject answers the same for both. A store that answers 404 for an absent
+            object gets the same True.
 
         Raises:
             BackendError: If the request fails.
@@ -189,7 +190,8 @@ class S3Backend:
         try:
             self._client.delete_object(Bucket=self._bucket, Key=self._object_key(key))
         except Exception as exc:
-            raise classify_s3_error(exc, operation="delete", key=key) from exc
+            if not _is_absent(exc, header_only=False):
+                raise classify_s3_error(exc, operation="delete", key=key) from exc
         return True
 
     def exists(self, key: str) -> bool:

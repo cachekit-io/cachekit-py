@@ -82,7 +82,7 @@ class S3BackendConfig(BaseBackendConfig):
     @field_validator("prefix", mode="after")
     @classmethod
     def validate_prefix(cls, v: str) -> str:
-        """Reject a prefix S3 would refuse in an object key."""
+        """Reject a line break, and a prefix that leaves no room for the name within S3's key limit."""
         if "\r" in v or "\n" in v:
             raise ValueError("prefix must not contain a carriage return or line feed")
         if len(v.encode("utf-8")) > MAX_PREFIX_BYTES:

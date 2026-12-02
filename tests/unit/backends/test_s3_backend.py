@@ -436,6 +436,13 @@ class TestDelete:
         assert backend.delete("k") is True
         assert wire.sent() == [("DELETE", f"/{_name('k')}")]
 
+    @pytest.mark.parametrize("reply", [_Reply(status=404, code="NoSuchKey"), _Reply(status=404)], ids=["NoSuchKey", "bare-404"])
+    def test_store_that_answers_404_for_an_absent_object_is_still_true(
+        self, backend: S3Backend, wire: _Wire, reply: _Reply
+    ) -> None:
+        wire.script(reply)
+        assert backend.delete("k") is True
+
 
 @pytest.mark.unit
 class TestPrefix:
