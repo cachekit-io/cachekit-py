@@ -32,6 +32,7 @@ Choose your storage backend:
 | [File](backends/file.md) | Local filesystem, zero dependencies |
 | [Memcached](backends/memcached.md) | High-throughput, consistent hashing |
 | [Google Cloud Storage](backends/gcs.md) | Durable, one object per entry, no server |
+| [S3](backends/s3.md) | Durable, one object per entry, no server; Amazon S3 and S3-compatible stores |
 | [CacheKit Cloud](backends/cachekitio.md) | Managed, zero infrastructure |
 | [L1-Only (None)](backends/none.md) | In-memory only, no external services |
 | [Custom](backends/custom.md) | Implement your own backend |
@@ -92,6 +93,7 @@ docs/
 │   ├── redis.md, file.md           # Built-in backends
 │   ├── memcached.md, cachekitio.md # Optional backends
 │   ├── gcs.md                      # Google Cloud Storage (optional)
+│   ├── s3.md                       # Amazon S3 and S3-compatible stores (optional)
 │   ├── none.md                     # L1-only mode
 │   └── custom.md                   # Custom backend guide
 │

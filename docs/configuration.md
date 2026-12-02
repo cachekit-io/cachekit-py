@@ -11,7 +11,7 @@
 
 ## Backend Options
 
-cachekit supports five backends. Pick the one that fits your infrastructure:
+cachekit supports six backends. Pick the one that fits your infrastructure:
 
 | Backend | Best For | Required Config |
 |---------|----------|----------------|
@@ -20,8 +20,9 @@ cachekit supports five backends. Pick the one that fits your infrastructure:
 | File | Local dev, testing | None |
 | Memcached | High-throughput, existing infra | `CACHEKIT_MEMCACHED_SERVERS` |
 | Google Cloud Storage | Durable results on Cloud Run and jobs, no server | `CACHEKIT_GCS_BUCKET` |
+| S3 | Durable results on Lambda, ECS tasks and batch jobs, no server; or an S3-compatible store | `CACHEKIT_S3_BUCKET` |
 
-`@cache` picks its backend from env vars at a function's first call; with nothing configured it caches L1-only, in process, and connects to nothing ([details](backends/README.md#4-nothing-configured-l1-only)). CacheKit Cloud is a managed alternative (currently in closed beta). File backend is intended for local development and testing only. Memcached is an optional backend (`pip install cachekit[memcached]`), and so is Google Cloud Storage (`pip install cachekit[gcs]`).
+`@cache` picks its backend from env vars at a function's first call; with nothing configured it caches L1-only, in process, and connects to nothing ([details](backends/README.md#4-nothing-configured-l1-only)). CacheKit Cloud is a managed alternative (currently in closed beta). File backend is intended for local development and testing only. Memcached is an optional backend (`pip install cachekit[memcached]`), and so are Google Cloud Storage (`pip install cachekit[gcs]`) and S3 (`pip install cachekit[s3]`).
 
 ### Redis Backend
 
@@ -67,6 +68,14 @@ High-throughput in-memory caching with consistent hashing across multiple server
 One object per cache entry in a GCS bucket, authenticated with Application Default Credentials. See [Google Cloud Storage Backend](backends/gcs.md) for IAM and the bucket lifecycle rule.
 
 **Configuration:** See the [Google Cloud Storage Backend](#google-cloud-storage-backend-environment-variables) section below.
+
+### S3 Backend
+
+> Requires: `pip install cachekit[s3]`
+
+One object per cache entry in an Amazon S3 bucket, or in an S3-compatible store named with `endpoint_url`, authenticated through boto3's default credential chain. See [S3 Backend](backends/s3.md) for IAM and the bucket lifecycle rule.
+
+**Configuration:** See the [S3 Backend](#s3-backend-environment-variables) section below.
 
 ---
 
@@ -277,6 +286,29 @@ CACHEKIT_GCS_TIMEOUT=10.0
 
 There is no credential variable: the backend uses [Application Default Credentials](backends/gcs.md#authentication).
 
+### S3 Backend Environment Variables
+
+> Requires: `pip install cachekit[s3]` or `uv add cachekit[s3]`
+
+```bash
+# Bucket that holds the entries (required; a bucket name, not an s3:// URL). Setting it selects the backend
+CACHEKIT_S3_BUCKET=my-cache-bucket
+
+# Object-key prefix, used verbatim (default: "", the bucket root). A storage location only
+CACHEKIT_S3_PREFIX=cachekit/
+
+# Region of the bucket (default: none; boto3 looks for AWS_REGION, AWS_DEFAULT_REGION, the shared config file)
+CACHEKIT_S3_REGION=eu-west-2
+
+# Endpoint of an S3-compatible store (default: none, AWS S3)
+CACHEKIT_S3_ENDPOINT_URL=https://s3.example.com
+
+# Seconds to wait for a connection, and between bytes of a response (default: 10.0, range: 0.1-600.0)
+CACHEKIT_S3_TIMEOUT=10.0
+```
+
+There is no credential variable: the backend uses [boto3's default credential chain](backends/s3.md#authentication).
+
 ---
 
 ## L1 Cache Configuration
@@ -440,7 +472,7 @@ def secure_function():
 
 > [!IMPORTANT]
 > When multiple environment variables could apply, cachekit follows this priority order.
-> The five backend selectors are the exception: they have no order, so set exactly one
+> The six backend selectors are the exception: they have no order, so set exactly one
 > ([details](backends/README.md#3-environment-variable-auto-detection)).
 
 ### Redis URL Priority

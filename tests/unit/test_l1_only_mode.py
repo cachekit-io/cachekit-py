@@ -623,6 +623,7 @@ class TestEncryptionRefusesL1Only:
             "CACHEKIT_MEMCACHED_SERVERS",
             "CACHEKIT_FILE_CACHE_DIR",
             "CACHEKIT_GCS_BUCKET",
+            "CACHEKIT_S3_BUCKET",
         ):
             assert selector in msg
 

@@ -21,6 +21,7 @@ from cachekit.backends.file.config import FileBackendConfig
 from cachekit.backends.gcs.config import GCSBackendConfig
 from cachekit.backends.memcached.config import MemcachedBackendConfig
 from cachekit.backends.redis.config import RedisBackendConfig
+from cachekit.backends.s3.config import S3BackendConfig
 
 # All backend config classes that must follow the pattern
 BACKEND_CONFIGS: list[type[BaseBackendConfig]] = [
@@ -29,10 +30,14 @@ BACKEND_CONFIGS: list[type[BaseBackendConfig]] = [
     CachekitIOBackendConfig,
     MemcachedBackendConfig,
     GCSBackendConfig,
+    S3BackendConfig,
 ]
 
 # Constructor arguments for a config that has a required field and is still instantiated below.
-REQUIRED_KWARGS: dict[type[BaseBackendConfig], dict[str, str]] = {GCSBackendConfig: {"bucket": "cache-bucket"}}
+REQUIRED_KWARGS: dict[type[BaseBackendConfig], dict[str, str]] = {
+    GCSBackendConfig: {"bucket": "cache-bucket"},
+    S3BackendConfig: {"bucket": "cache-bucket"},
+}
 
 # Required model_config settings from BaseBackendConfig
 REQUIRED_MODEL_CONFIG_KEYS = {

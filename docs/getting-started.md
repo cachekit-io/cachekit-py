@@ -23,7 +23,7 @@
 ## Quick Start
 
 CacheKit provides a unified caching API with pluggable backends. You write `@cache`
-once; the backend (Redis, CacheKit Cloud, Memcached, Google Cloud Storage, or File / L1-only) is selected from
+once; the backend (Redis, CacheKit Cloud, Memcached, Google Cloud Storage, S3, or File / L1-only) is selected from
 your environment. See [Choose Your Backend](#choose-your-backend) for the full menu.
 
 With nothing configured, `@cache` caches in L1 only, in process, like `lru_cache`. It
@@ -252,7 +252,7 @@ export CACHEKIT_CONNECTION_POOL_SIZE=50
 
 ## Choose Your Backend
 
-Five paths depending on your situation:
+Six paths depending on your situation:
 
 | Backend | When to use | Setup effort |
 |:--------|:------------|:-------------|
@@ -260,6 +260,7 @@ Five paths depending on your situation:
 | **CacheKit Cloud** (closed beta) | Skip Redis ops, managed edge caching | Low — API key only |
 | **Memcached** (optional) | High-throughput, existing Memcached infra | Low — `pip install cachekit[memcached]` |
 | **Google Cloud Storage** (optional) | Cloud Run and jobs: durable results, no server | Low — `pip install cachekit[gcs]` and a bucket |
+| **S3** (optional) | Lambda, ECS tasks and batch jobs: durable results, no server; or an S3-compatible store | Low — `pip install cachekit[s3]` and a bucket |
 | **File / L1-only** | Local dev, tests, no external deps | None |
 
 ### Redis (Recommended)
@@ -344,6 +345,28 @@ def get_user(user_id: int):
 ```
 
 See [Google Cloud Storage Backend](backends/gcs.md) for IAM and the bucket lifecycle rule.
+
+### S3 (Optional)
+
+One object per cache entry in a bucket you own, in Amazon S3 or an S3-compatible store (`endpoint_url`). Durable and shared, with no server to run; each L1 miss is a request to S3.
+
+```bash
+pip install cachekit[s3]
+# Auth: boto3's default credential chain (the workload's role on AWS, or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or AWS_PROFILE elsewhere)
+```
+
+```python notest
+from cachekit import cache
+from cachekit.backends.s3 import S3Backend, S3BackendConfig
+
+backend = S3Backend(S3BackendConfig(bucket="my-cache-bucket"))
+
+@cache(backend=backend, ttl=3600)
+def get_user(user_id: int):
+    return fetch_from_db(user_id)
+```
+
+See [S3 Backend](backends/s3.md) for IAM and the bucket lifecycle rule. Expired entries stay in the bucket until that rule removes them.
 
 ### File / L1-Only (Dev and Testing)
 

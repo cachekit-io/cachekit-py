@@ -418,11 +418,51 @@ class TestDefaultBackendProvider:
 
         message = str(exc_info.value)
         assert "(CACHEKIT_FILE_CACHE_DIR, CACHEKIT_GCS_BUCKET)" in message
-        assert "CACHEKIT_FILE_CACHE_DIR / CACHEKIT_GCS_BUCKET, or pass backend=" in message
+        assert "CACHEKIT_FILE_CACHE_DIR / CACHEKIT_GCS_BUCKET / CACHEKIT_S3_BUCKET, or pass backend=" in message
 
     def test_gcs_bucket_counts_as_configured(self) -> None:
         """With only CACHEKIT_GCS_BUCKET set, in any casing, a decorator must not fall back to L1 only."""
         for name in ("CACHEKIT_GCS_BUCKET", "cachekit_gcs_bucket"):
+            with mock.patch.dict("os.environ", {name: "cache-bucket"}, clear=True):
+                assert DefaultBackendProvider()._is_configured() is True
+
+    def test_get_backend_returns_s3_when_bucket_set(self) -> None:
+        """CACHEKIT_S3_BUCKET alone → S3Backend, built once from the environment."""
+        from cachekit.backends.s3 import S3BackendConfig
+
+        provider = DefaultBackendProvider()
+        assert provider._s3_backend is None
+
+        with mock.patch.dict("os.environ", {"CACHEKIT_S3_BUCKET": "cache-bucket"}, clear=True):
+            with mock.patch("cachekit.backends.s3.S3Backend") as mock_s3:
+                backend = provider.get_backend()
+
+                assert backend is mock_s3.return_value
+                assert provider.get_backend() is backend
+                mock_s3.assert_called_once()
+                (config,) = mock_s3.call_args.args
+                assert isinstance(config, S3BackendConfig)
+                assert config.bucket == "cache-bucket"
+
+    def test_s3_bucket_with_gcs_bucket_is_ambiguous(self) -> None:
+        """CACHEKIT_S3_BUCKET is a selector like the others: a second one raises, and the message lists it."""
+        from cachekit.config.validation import ConfigurationError
+
+        provider = DefaultBackendProvider()
+
+        with mock.patch.dict(
+            "os.environ", {"CACHEKIT_S3_BUCKET": "cache-bucket", "CACHEKIT_GCS_BUCKET": "cache-bucket"}, clear=True
+        ):
+            with pytest.raises(ConfigurationError, match="Ambiguous backend") as exc_info:
+                provider.get_backend()
+
+        message = str(exc_info.value)
+        assert "(CACHEKIT_GCS_BUCKET, CACHEKIT_S3_BUCKET)" in message
+        assert "CACHEKIT_GCS_BUCKET / CACHEKIT_S3_BUCKET, or pass backend=" in message
+
+    def test_s3_bucket_counts_as_configured(self) -> None:
+        """With only CACHEKIT_S3_BUCKET set, in any casing, a decorator must not fall back to L1 only."""
+        for name in ("CACHEKIT_S3_BUCKET", "cachekit_s3_bucket"):
             with mock.patch.dict("os.environ", {name: "cache-bucket"}, clear=True):
                 assert DefaultBackendProvider()._is_configured() is True
 

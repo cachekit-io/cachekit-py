@@ -17,6 +17,7 @@ Public API:
     - RedisBackend: Redis implementation
     - MemcachedBackend: Memcached implementation (requires pymemcache)
     - GCSBackend: Google Cloud Storage implementation (requires google-cloud-storage)
+    - S3Backend: S3 implementation, for AWS S3 and S3-compatible stores (requires boto3)
 
 Usage:
     >>> from cachekit.backends import BaseBackend, RedisBackend, BackendError
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from cachekit.backends.gcs import GCSBackend
     from cachekit.backends.memcached import MemcachedBackend
     from cachekit.backends.redis import RedisBackend
+    from cachekit.backends.s3 import S3Backend
 
 __all__ = [
     "BaseBackend",
@@ -67,6 +69,7 @@ __all__ = [
     "RedisBackend",
     "MemcachedBackend",
     "GCSBackend",
+    "S3Backend",
 ]
 
 
@@ -112,7 +115,7 @@ class BackendProvider(Protocol):
 
 
 def __getattr__(name: str):
-    """Lazy imports: pymemcache or google-cloud-storage may not be installed, and redis-py loads only for a program that uses Redis.
+    """Lazy imports: pymemcache, google-cloud-storage or boto3 may not be installed, and redis-py loads only for a program that uses Redis.
 
     Loading redis-py loads hiredis, which re-enables the GIL on a free-threaded build, so
     ``import cachekit`` must not load it (see cachekit.hiredis_compat).
@@ -129,4 +132,8 @@ def __getattr__(name: str):
         from cachekit.backends.gcs import GCSBackend
 
         return GCSBackend
+    if name == "S3Backend":
+        from cachekit.backends.s3 import S3Backend
+
+        return S3Backend
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

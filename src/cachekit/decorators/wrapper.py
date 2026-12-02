@@ -946,7 +946,8 @@ def create_cache_wrapper(
             "objects, which cannot be ciphertext. Drop backend=None (the backend then "
             "resolves from set_default_backend(), else the one CACHEKIT_* selector set: "
             "CACHEKIT_API_KEY, CACHEKIT_REDIS_URL, CACHEKIT_MEMCACHED_SERVERS, "
-            "CACHEKIT_FILE_CACHE_DIR or CACHEKIT_GCS_BUCKET, else REDIS_URL / localhost Redis; see "
+            "CACHEKIT_FILE_CACHE_DIR, CACHEKIT_GCS_BUCKET or CACHEKIT_S3_BUCKET, else REDIS_URL / "
+            "localhost Redis; see "
             "docs/backends/README.md) or pass one explicitly to keep @cache.secure / "
             "encryption=True."
         )

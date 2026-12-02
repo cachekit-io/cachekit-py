@@ -167,6 +167,12 @@ jobs:
       if: github.event_name == 'push'
       run: bash .github/scripts/start-fake-gcs.sh
 
+    # Push runs only: tests/integration/test_s3_integration.py skips its whole module when
+    # nothing answers on 127.0.0.1:5000.
+    - name: Start the S3 emulator
+      if: github.event_name == 'push'
+      run: bash .github/scripts/start-moto-s3.sh
+
     - name: Run full test suite (main)
       if: github.event_name == 'push'
       env:
@@ -195,6 +201,10 @@ jobs:
     - name: Check the GCS integration tests ran
       if: github.event_name == 'push'
       run: python3 .github/scripts/assert-junit-ran.py junit.xml tests.integration.test_gcs_integration
+
+    - name: Check the S3 integration tests ran
+      if: github.event_name == 'push'
+      run: python3 .github/scripts/assert-junit-ran.py junit.xml tests.integration.test_s3_integration
 
     # Executable docs are tests: docstring examples, tests/docs/ and the docs/
     # markdown blocks. None of them sit under tests/unit or tests/critical, so
