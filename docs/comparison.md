@@ -168,7 +168,7 @@ sequenceDiagram
 
 **Why cachekit wins**:
 - **Same code**: `@cache` decorator works with or without Redis
-- **Pluggable backends**: Redis, CacheKit Cloud, File, Memcached built-in, plus custom protocol
+- **Pluggable backends**: Redis, CacheKit Cloud, File, Memcached, Google Cloud Storage, S3 built-in, plus custom protocol
 - **Graceful degradation**: Redis down? L1 cache serves, app continues
 - **No vendor lock-in**: Backend protocol is documented, implement your own
 
@@ -514,7 +514,7 @@ A: Yes. Works with any framework (FastAPI, Django, Flask, etc). Metrics integrat
 A: The app keeps working. Redis errors are logged, and your function runs and returns its result. If Redis was down when the backend was first built, nothing is cached and repeated failures open the circuit breaker, so calls stop waiting on Redis. If Redis goes away later, L1 still caches results in-process. While the breaker is open, L1 hits are still served and a miss runs the function.
 
 **Q: Can I use my own backend?**
-A: Yes. Four built-in backends (Redis, CacheKit Cloud, File, Memcached) or implement the BaseBackend protocol (~100 LOC) for custom storage.
+A: Yes. Six built-in backends (Redis, CacheKit Cloud, File, Memcached, Google Cloud Storage, S3) or implement the BaseBackend protocol (~100 LOC) for custom storage.
 
 ---
 

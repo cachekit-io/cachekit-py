@@ -30,7 +30,7 @@ cachekit uses a hybrid Python-Rust architecture to provide production caching wi
 > [!TIP]
 > **Architecture Principles:**
 > - **L1 + L2 Caching**: In-memory bytes cache (L1) + pluggable backend storage (L2) for optimal performance
-> - **Backend Abstraction**: Protocol-based L2 backend layer (Redis, CacheKit Cloud, File, Memcached, custom)
+> - **Backend Abstraction**: Protocol-based L2 backend layer (Redis, CacheKit Cloud, File, Memcached, Google Cloud Storage, S3, custom)
 > - **Bytes-Only Storage**: with a backend configured, L1 stores serialized bytes (encrypted or plaintext), not Python objects; L1-only mode (`backend=None`) stores the object itself. After its first hit, a plaintext entry of the default or auto serializer with integrity checking on is held as its verified MessagePack where that is no longer than the envelope, so later hits skip the decompress and checksum, and an orjson entry as its checksummed JSON, so later hits skip the checksum; every hit still runs the bounded decode (see [Storage Architecture](#storage-architecture)); encrypted caches keep the ciphertext
 > - **Security First**: Decompression bomb protection, checksum validation, size limits, encrypted-at-rest
 > - **Performance Optimized**: Thread affinity, connection pooling, pre-cached serializers
@@ -528,7 +528,7 @@ class BaseBackend(Protocol):
 - **Bytes-only interface**: Language-agnostic, no Python-specific types
 - **Stateless operations**: No connection management in protocol
 - **Simple and focused**: Four operations only (get/set/delete/exists)
-- **Works for any backend**: Redis, CacheKit Cloud, File, Memcached, custom implementations
+- **Works for any backend**: Redis, CacheKit Cloud, File, Memcached, Google Cloud Storage, S3, custom implementations
 
 ### RedisBackend
 

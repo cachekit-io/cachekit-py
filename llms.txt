@@ -1,8 +1,8 @@
 # cachekit
 
-> Caching for Python, TypeScript and Rust, with opt-in zero-knowledge encryption, circuit breakers and stampede protection. This is the Python SDK: intent-based decorators with distributed locking, Prometheus metrics and AES-256-GCM encryption on a Rust-powered core. Zero-config L1 in-memory; scales to Redis, Memcached, File, Google Cloud Storage, or CacheKit Cloud.
+> Caching for Python, TypeScript and Rust, with opt-in zero-knowledge encryption, circuit breakers and stampede protection. This is the Python SDK: intent-based decorators with distributed locking, Prometheus metrics and AES-256-GCM encryption on a Rust-powered core. Zero-config L1 in-memory; scales to Redis, Memcached, File, Google Cloud Storage, S3, or CacheKit Cloud.
 
-cachekit provides decorator-based caching with circuit breaker, distributed locking, Prometheus metrics, L1+L2 dual-layer caching, and optional zero-knowledge encryption. Supports 5 built-in backends (Redis, Memcached, File, Google Cloud Storage, CacheKit Cloud) plus custom backends via the BaseBackend protocol.
+cachekit provides decorator-based caching with circuit breaker, distributed locking, Prometheus metrics, L1+L2 dual-layer caching, and optional zero-knowledge encryption. Supports 6 built-in backends (Redis, Memcached, File, Google Cloud Storage, S3, CacheKit Cloud) plus custom backends via the BaseBackend protocol.
 
 ## Quick Start
 
@@ -30,7 +30,7 @@ def get_patient(id: int):
 
 ## Backends
 
-5 built-in backends, all implementing the BaseBackend protocol (get/set/delete/exists/health_check):
+6 built-in backends, all implementing the BaseBackend protocol (get/set/delete/exists/health_check):
 
 | Backend | Install | Use Case |
 |---------|---------|----------|
@@ -38,6 +38,7 @@ def get_patient(id: int):
 | **Memcached** | `pip install cachekit[memcached]` | High-throughput, existing infra |
 | **File** | included | Single-machine, zero-dependency |
 | **Google Cloud Storage** | `pip install cachekit[gcs]` | Durable shared cache with no server (Cloud Run, jobs) |
+| **S3** | `pip install cachekit[s3]` | Durable shared cache with no server (Lambda, ECS tasks, batch jobs), or an S3-compatible store |
 | **CacheKit Cloud** (`CachekitIOBackend`) | included | Managed, zero infrastructure (closed beta) |
 
 ### Redis
@@ -82,6 +83,20 @@ from cachekit.backends.gcs import GCSBackend, GCSBackendConfig
 # Environment: CACHEKIT_GCS_BUCKET=my-cache-bucket (auth: Application Default Credentials)
 config = GCSBackendConfig(bucket="my-cache-bucket", prefix="cachekit/")
 backend = GCSBackend(config)
+
+@cache(backend=backend, ttl=3600)
+def cached_fn():
+    return data
+```
+
+### S3
+```python
+from cachekit.backends.s3 import S3Backend, S3BackendConfig
+
+# Environment: CACHEKIT_S3_BUCKET=my-cache-bucket (auth: boto3's default credential chain)
+# An S3-compatible store: add endpoint_url="https://s3.example.com" (CACHEKIT_S3_ENDPOINT_URL)
+config = S3BackendConfig(bucket="my-cache-bucket", prefix="cachekit/")
+backend = S3Backend(config)
 
 @cache(backend=backend, ttl=3600)
 def cached_fn():
@@ -157,6 +172,10 @@ CACHEKIT_FILE_MAX_SIZE_MB=500
 CACHEKIT_GCS_BUCKET=my-cache-bucket
 CACHEKIT_GCS_PREFIX=cachekit/
 
+# S3 (auth: boto3's default credential chain)
+CACHEKIT_S3_BUCKET=my-cache-bucket
+CACHEKIT_S3_PREFIX=cachekit/
+
 # CacheKit Cloud
 CACHEKIT_API_KEY=your-api-key
 CACHEKIT_API_URL=https://api.cachekit.io
@@ -183,6 +202,7 @@ CACHEKIT_MASTER_KEY=hex-encoded-32-byte-key
 - [File](docs/backends/file.md): Local filesystem caching
 - [Memcached](docs/backends/memcached.md): High-throughput caching
 - [Google Cloud Storage](docs/backends/gcs.md): One object per entry, file-backend format, IAM and lifecycle rule
+- [S3](docs/backends/s3.md): One object per entry, file-backend format, IAM and lifecycle rule; Amazon S3 and S3-compatible stores
 - [CacheKit Cloud](docs/backends/cachekitio.md): Managed backend (closed beta)
 - [Custom Backends](docs/backends/custom.md): Implement BaseBackend
 

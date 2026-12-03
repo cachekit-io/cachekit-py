@@ -181,6 +181,7 @@ STORAGE_EMULATOR_HOST=http://localhost:4443 uv run pytest tests/integration/test
 
 - [Backend Guide](README.md) — Backend comparison and resolution priority
 - [File Backend](file.md) — The same entry format on local disk
+- [S3 Backend](s3.md) — The same entry format in an S3 bucket
 - [Redis Backend](redis.md) — Low-latency shared caching with locking support
 - [Configuration Guide](../configuration.md) — Full environment variable reference
 
