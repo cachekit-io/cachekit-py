@@ -95,6 +95,8 @@ from cachekit.backends.s3 import S3Backend, S3BackendConfig
 
 # Environment: CACHEKIT_S3_BUCKET=my-cache-bucket (auth: boto3's default credential chain)
 # An S3-compatible store: add endpoint_url="https://s3.example.com" (CACHEKIT_S3_ENDPOINT_URL)
+# Cloudflare R2 (tested): endpoint_url="https://<ACCOUNT_ID>.r2.cloudflarestorage.com", region="auto",
+# and an R2 API token's keys in AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
 config = S3BackendConfig(bucket="my-cache-bucket", prefix="cachekit/")
 backend = S3Backend(config)
 
@@ -202,7 +204,7 @@ CACHEKIT_MASTER_KEY=hex-encoded-32-byte-key
 - [File](docs/backends/file.md): Local filesystem caching
 - [Memcached](docs/backends/memcached.md): High-throughput caching
 - [Google Cloud Storage](docs/backends/gcs.md): One object per entry, file-backend format, IAM and lifecycle rule
-- [S3](docs/backends/s3.md): One object per entry, file-backend format, IAM and lifecycle rule; Amazon S3 and S3-compatible stores
+- [S3](docs/backends/s3.md): One object per entry, file-backend format, IAM and lifecycle rule; Amazon S3 and S3-compatible stores (Cloudflare R2 tested)
 - [CacheKit Cloud](docs/backends/cachekitio.md): Managed backend (closed beta)
 - [Custom Backends](docs/backends/custom.md): Implement BaseBackend
 

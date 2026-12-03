@@ -385,7 +385,7 @@ def expensive_api_call(user_id: int):
     return fetch_user_data(user_id)
 ```
 
-One object per entry, in the file backend's format, in Amazon S3 or an S3-compatible store (`endpoint_url`). See [S3 Backend](docs/backends/s3.md) for IAM and the bucket lifecycle rule.
+One object per entry, in the file backend's format, in Amazon S3 or an S3-compatible store (`endpoint_url`). Cloudflare R2 is a tested one: see [Cloudflare R2](docs/backends/s3.md#cloudflare-r2). See [S3 Backend](docs/backends/s3.md) for IAM and the bucket lifecycle rule.
 
 *Requires: `pip install cachekit[s3]` or `uv add cachekit[s3]`*
 
