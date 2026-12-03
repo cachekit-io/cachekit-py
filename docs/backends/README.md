@@ -147,7 +147,7 @@ calling process knows (see [Whole-Function Invalidation](../features/l1-invalida
 
 **Use [S3Backend](s3.md) when**:
 - The workload runs on Lambda, ECS tasks or batch jobs, with no Redis and no disk that survives a run
-- Your bucket is in an S3-compatible store rather than AWS S3: point `endpoint_url` at it ([S3-Compatible Stores](s3.md#s3-compatible-stores))
+- Your bucket is in an S3-compatible store rather than AWS S3: point `endpoint_url` at it ([S3-Compatible Stores](s3.md#s3-compatible-stores); [Cloudflare R2](s3.md#cloudflare-r2) is tested)
 - The cached call is expensive and its result is worth keeping for hours or days
 - A round trip to S3 on each L1 miss is acceptable ([not measured here](../performance.md#not-measured-here))
 
