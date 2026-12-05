@@ -152,7 +152,7 @@ A 404 on a read or a delete is not an error: `get` returns `None`, `exists` and 
 
 ## Characteristics
 
-- Latency: one HTTPS round trip to the bucket's region per operation, hit or miss. Create the bucket in the region the workload runs in: a bucket in another region adds the full inter-region round trip to every L1 miss ([not measured here](../performance.md#not-measured-here))
+- Latency: one HTTPS round trip to the bucket's region per operation, hit or miss. Create the bucket in the region the workload runs in: with a bucket in another region, every L1 miss is an inter-region round trip ([not measured here](../performance.md#not-measured-here))
 - TTL support: Yes, checked on read; no upper bound below the file format's 10 years
 - Cross-process: Yes (shared by every process that can reach the bucket)
 - Persistence: Yes
