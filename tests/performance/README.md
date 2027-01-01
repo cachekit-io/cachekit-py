@@ -23,6 +23,8 @@ self-calibration (`test_measurement_calibration.py`) — run before trusting any
 `gil_benchmark.py` reports serializer thread-scaling under the current interpreter.
 `ft_scaling_bench.py` reports decorated-call thread-scaling, GIL vs no-GIL, in interleaved
 arms (manual; see [docs/free-threading.md](../../docs/free-threading.md#decorated-call-scaling)).
+`gil_release_bench.py` compares two builds of the extension in one process, with other threads
+making cache calls or busy in Python; it is how `GIL_RELEASE_MIN_BYTES` was chosen (manual).
 Run the whole battery with `make perf`; gate regressions with `make perf-compare`.
 
 **Instruction budgets.** `ir_budget.py` (`make perf-ir`) is the deterministic gate: main-thread

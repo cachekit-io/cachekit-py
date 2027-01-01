@@ -263,6 +263,15 @@ def get_historical_data(symbol: str, date: str):
 
 **Mitigation:** set `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` together, if most cached values are around 1MB (see [Large Payloads and glibc malloc](#large-payloads-and-glibc-malloc)).
 
+### Bottleneck 4: Waiting for the GIL in Threaded Apps
+
+**Problem:** on a GIL build, a thread that releases the GIL while another thread is running Python can wait a whole switch interval (5ms by default) to get it back. Every socket read and write of an L2 call releases it. So does compressing or decompressing a payload of 8KB (8,192 bytes as MessagePack) or more, which lets other threads run meanwhile. Smaller payloads are compressed and decompressed with the GIL held, because that takes microseconds.
+
+**Mitigations:**
+- **Keep L1 on** (the default), so repeat reads make no socket call
+- **Move CPU-bound Python work** out of the threads that serve cached calls, into another process
+- **Lower the interval** with [`sys.setswitchinterval`](https://docs.python.org/3/library/sys.html#sys.setswitchinterval) if you cannot: it bounds each wait, at the cost of more thread switches across the whole process
+
 ## Large Payloads and glibc malloc
 
 A set holds several payload-sized buffers at once: the MessagePack output, the LZ4 output, the envelope, the ciphertext and the stored frame; a get holds as many. When they are freed, glibc hands the top of its heap back to the kernel once more than its trim threshold is free, and any buffer at or above its mmap threshold that neither a freed chunk nor the heap's free top can hold gets a fresh `mmap`. The next call takes those pages back, one page fault per 4KB. glibc raises both thresholds at run time to fit the largest `mmap`-ed buffer freed so far, so the fault count depends on every large allocation in the process and on the payload's shape: removing one buffer can raise the count for another shape.

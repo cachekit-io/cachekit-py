@@ -263,7 +263,7 @@ On the tenant-scoped Redis backend, every successful invalidation is announced o
 
 | Guarantee | Mechanism |
 |:----------|:----------|
-| GIL protection | All FFI calls acquire GIL |
+| Interpreter access | Rust touches Python objects only while attached to the interpreter (PyO3's `Python` token); code that runs with the GIL released reads immutable `bytes` or its own copy |
 | Rust synchronization | `Send`/`Sync` guarantees in cachekit-core |
 | TSan validation | PyO3 false positives documented |
 

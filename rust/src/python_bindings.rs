@@ -10,6 +10,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyBufferError;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
+use pyo3::marker::Ungil;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 #[cfg(feature = "encryption")]
@@ -52,15 +53,93 @@ fn retrieve_error_to_py(err: ByteStorageError) -> PyErr {
     }
 }
 
+/// Uncompressed payload size, in bytes, from which `store`, `retrieve` and `retrieve_data`
+/// release the GIL.
+///
+/// Both choices cost something. Release it while another thread is running Python, and this thread
+/// may wait a whole switch interval (5 ms by default) to get it back, however short the call was.
+/// Hold it, and other threads' cache calls stop overlapping with this one. 8 KiB is the largest
+/// power of two at which holding cost nothing measurable: with other threads making cache calls, a
+/// decorated set was 3% slower at p50 at 16 KiB, and 37% slower at 128 KiB. Re-measure with
+/// `tests/performance/gil_release_bench.py` before changing it.
+const GIL_RELEASE_MIN_BYTES: usize = 8 * 1024;
+
+/// The `original_size` field of a `StorageEnvelope` in the one shape cachekit-core writes
+/// (`[bin, [u8; 8], uint, str]`), read without decoding the envelope. None for any other bytes.
+///
+/// The field is untrusted, but it bounds the work: core never decompresses past it.
+fn declared_original_size(envelope: &[u8]) -> Option<usize> {
+    fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = rest.split_at_checked(len)?;
+        *rest = tail;
+        Some(head)
+    }
+    fn take_uint(rest: &mut &[u8], width: usize) -> Option<usize> {
+        let bytes = take(rest, width)?;
+        Some(bytes.iter().fold(0, |n, b| n << 8 | usize::from(*b)))
+    }
+
+    let mut rest = envelope;
+    if take_uint(&mut rest, 1)? != 0x94 {
+        return None;
+    }
+    let payload_len = match take_uint(&mut rest, 1)? {
+        0xc4 => take_uint(&mut rest, 1)?,
+        0xc5 => take_uint(&mut rest, 2)?,
+        0xc6 => take_uint(&mut rest, 4)?,
+        _ => return None,
+    };
+    take(&mut rest, payload_len)?;
+    if take_uint(&mut rest, 1)? != 0x98 {
+        return None;
+    }
+    for _ in 0..8 {
+        match take_uint(&mut rest, 1)? {
+            0..=0x7f => {}
+            0xcc => {
+                take(&mut rest, 1)?;
+            }
+            _ => return None,
+        }
+    }
+    match take_uint(&mut rest, 1)? {
+        n @ 0..=0x7f => Some(n),
+        0xcc => take_uint(&mut rest, 1),
+        0xcd => take_uint(&mut rest, 2),
+        0xce => take_uint(&mut rest, 4),
+        _ => None,
+    }
+}
+
 /// Python wrapper for ByteStorage
 #[pyclass(name = "ByteStorage")]
 pub struct PyByteStorage {
     inner: ByteStorage,
+    /// `GIL_RELEASE_MIN_BYTES`, or 0 (always detach) when the GIL is off: there is then no GIL to
+    /// wait for, and a thread that stays attached stalls a stop-the-world pause instead.
+    detach_min_bytes: usize,
 }
 
-impl Default for PyByteStorage {
-    fn default() -> Self {
-        Self::new(None)
+impl PyByteStorage {
+    /// Run `f` detached from the interpreter if it handles at least `detach_min_bytes`.
+    fn run<T: Ungil>(&self, py: Python<'_>, bytes: usize, f: impl Ungil + FnOnce() -> T) -> T {
+        if bytes >= self.detach_min_bytes {
+            py.detach(f)
+        } else {
+            f()
+        }
+    }
+
+    /// `run` for a read, sized by what the envelope expands to: a small envelope can hold a large
+    /// payload. Bytes `declared_original_size` cannot read detach whatever their length.
+    fn run_read<T: Ungil>(
+        &self,
+        py: Python<'_>,
+        envelope: &[u8],
+        f: impl Ungil + FnOnce() -> T,
+    ) -> T {
+        let bytes = declared_original_size(envelope).unwrap_or(usize::MAX);
+        self.run(py, bytes.max(envelope.len()), f)
     }
 }
 
@@ -226,10 +305,21 @@ pub fn bytes_view_borrows_py(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult
 #[pymethods]
 impl PyByteStorage {
     #[new]
-    pub fn new(default_format: Option<String>) -> Self {
-        Self {
+    pub fn new(py: Python<'_>, default_format: Option<String>) -> PyResult<Self> {
+        // Absent before CPython 3.13, where the GIL is always on. It can turn on later (an import
+        // can do that) but never off, so a stale answer only means detaching on every call.
+        let gil_enabled = match py.import("sys")?.getattr_opt("_is_gil_enabled")? {
+            Some(check) => check.call0()?.extract()?,
+            None => true,
+        };
+        Ok(Self {
             inner: ByteStorage::new(default_format),
-        }
+            detach_min_bytes: if gil_enabled {
+                GIL_RELEASE_MIN_BYTES
+            } else {
+                0
+            },
+        })
     }
 
     /// Store arbitrary bytes with compression and checksums
@@ -241,11 +331,11 @@ impl PyByteStorage {
     /// Returns:
     ///     Bytes: Serialized StorageEnvelope
     pub fn store(&self, py: Python, data: &[u8], format: Option<String>) -> PyResult<Py<PyBytes>> {
-        // Detach from the GIL: LZ4 + xxh3 on a large payload otherwise blocks every
-        // Python thread for the full compression duration (cachekit-core#45).
+        // Detach for a large payload: LZ4 + xxh3 on one otherwise blocks every Python
+        // thread for the full compression duration (cachekit-core#45).
         // Sound: `data` borrows an immutable `bytes` buffer kept alive by this call.
-        let envelope_bytes = py
-            .detach(|| self.inner.store(data, format))
+        let envelope_bytes = self
+            .run(py, data.len(), || self.inner.store(data, format))
             .map_err(|e| PyValueError::new_err(format!("Storage failed: {}", e)))?;
 
         Ok(PyBytes::new(py, &envelope_bytes).into())
@@ -267,12 +357,12 @@ impl PyByteStorage {
         py: Python,
         envelope_bytes: &Bound<'_, PyAny>,
     ) -> PyResult<(Vec<u8>, String)> {
-        // Borrowing across the GIL release below is only sound when the backing storage
+        // Borrowing across a GIL release below is only sound when the backing storage
         // is immutable — bytes_view proves that or copies (see its doc).
         let view = bytes_view(py, envelope_bytes)?;
         let data = view.as_slice();
-        // Detach from the GIL for decompression + checksum (see store()).
-        py.detach(|| self.inner.retrieve(data))
+        // Detach for a large decompression + checksum (see store()).
+        self.run_read(py, data, || self.inner.retrieve(data))
             .map_err(retrieve_error_to_py)
     }
 
@@ -292,7 +382,7 @@ impl PyByteStorage {
         // Same borrow and GIL release as retrieve(), for the same reasons.
         let view = bytes_view(py, envelope_bytes)?;
         let data = view.as_slice();
-        py.detach(|| self.inner.retrieve_data(data))
+        self.run_read(py, data, || self.inner.retrieve_data(data))
             .map_err(retrieve_error_to_py)
     }
 

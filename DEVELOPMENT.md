@@ -174,7 +174,7 @@ fn compress_bytes(data: &[u8]) -> PyResult<Vec<u8>> {
 |:--------|:---------|
 | Type conversion | Python → Rust automatic (`&[u8]`, `String`, `Vec<u8>`) |
 | Error handling | `PyResult<T>` converts Rust errors to Python exceptions |
-| GIL | Held during FFI calls |
+| GIL | Held, except that `ByteStorage` `store`, `retrieve` and `retrieve_data` release it from 8 KiB uncompressed (`GIL_RELEASE_MIN_BYTES`) |
 | Panics | Rust panic → Python `RuntimeError` |
 
 ### Serialization Pipeline
