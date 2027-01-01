@@ -41,6 +41,7 @@ def waiter_ran() -> Iterator[Callable[[], int]]:
     while not ticks[0]:
         time.sleep(0.001)
     sys.setswitchinterval(1000)
+    time.sleep(0.02)  # the waiter may still be queued on the old interval, which would force one release
     try:
         yield lambda: ticks[0]
     finally:

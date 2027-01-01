@@ -42,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -105,7 +106,15 @@ def spin(stop: list[int]) -> None:
             pass
 
 
-def measure(fn: Any, op: str, kind: str, siblings: int, seconds: float, install: Any, arms: list[str]):
+def measure(
+    fn: Callable[[int], object],
+    op: str,
+    kind: str,
+    siblings: int,
+    seconds: float,
+    install: Callable[[str], None],
+    arms: list[str],
+) -> tuple[list[tuple[str, float, float]], list[tuple[float, float]]]:
     """Run one size; returns (arm, start, end) per block and (start, end) per decorated call."""
     fresh = itertools.count(1000)
     blocks: list[tuple[str, float, float]] = []
@@ -208,6 +217,9 @@ def main() -> None:
     args = parser.parse_args()
     if not getattr(sys, "_is_gil_enabled", lambda: True)():
         raise SystemExit("the GIL is off: there is nothing to measure")
+    redis_url = os.environ.get("REDIS_URL")
+    if not redis_url:
+        raise SystemExit("set REDIS_URL to a Redis this run can fill, for example redis://127.0.0.1:6399/0")
 
     import cachekit.serializers as serializers
     from cachekit import _rust_serializer, cache
@@ -221,7 +233,7 @@ def main() -> None:
         timed = {arm: Timed(load_storage(path, arm, directory), log) for arm, path in builds.items()}
     serializer: Any = serializers.get_serializer("default")
     kind, count = args.siblings.split(":")
-    backend = RedisBackend(redis_url=os.environ["REDIS_URL"])
+    backend = RedisBackend(redis_url=redis_url)
 
     for size in args.sizes:
         payload = value(args.kind, size)
