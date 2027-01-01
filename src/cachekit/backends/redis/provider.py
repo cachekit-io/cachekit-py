@@ -875,7 +875,9 @@ class PerRequestRedisBackend:
             BackendError: If the script or an ``UNLINK`` batch fails (``NOSCRIPT`` is
                 handled by redis-py re-loading the script). Keys already unlinked stay
                 deleted; members whose keys were not unlinked stay in the set for the next
-                drain.
+                drain. The error's ``_drained_keys`` holds the raw keys that completed
+                commands deleted. It cannot name keys that a failing script call itself deleted,
+                at most 10 000: Redis does not roll a script back, and no reply names them.
 
         Requires a single-instance (or primary/replica) Redis server >= 5.0 and, for
         restricted ACL users, the ``@scripting`` category. Redis Cluster and sharding proxies
@@ -883,11 +885,11 @@ class PerRequestRedisBackend:
         does not declare, which a cluster rejects and a proxy cannot route.
         """
         scoped_reg = self._scoped_key(registry_id)
+        out: set[str] = set()
         with _ClearedOnInterrupt():
             try:
                 if self._drain_script is None:
                     self._drain_script = self._client.register_script(_DRAIN_SCRIPT)
-                out: set[str] = set()
                 undecodable = 0
                 for _ in range(_DRAIN_MAX_ROUNDS):
                     popped = self._drain_script(keys=[scoped_reg], args=[self.key_prefix, _DRAIN_CHUNK])
@@ -927,6 +929,7 @@ class PerRequestRedisBackend:
                     out.update(chunk)
             except Exception as exc:
                 error = classify_redis_error(exc, operation="drain_tracked", key=registry_id)
+                error._drained_keys = out
             else:
                 logger.log(
                     logging.WARNING if len(out) > _DRAIN_WARN_KEYS else logging.INFO,

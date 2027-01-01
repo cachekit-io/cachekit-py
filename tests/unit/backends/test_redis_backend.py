@@ -33,6 +33,7 @@ import inspect
 import logging
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -52,6 +53,7 @@ from cachekit.backends.errors import BackendError
 from cachekit.backends.redis import RedisBackend
 from cachekit.backends.redis import provider as provider_module
 from cachekit.backends.redis.provider import PerRequestRedisBackend, RedisBackendProvider
+from cachekit.hash_utils import redact_error_for_log
 from tests.fixtures.tenant import as_tenant
 
 
@@ -864,7 +866,45 @@ class TestKeyRegistryControlFlow:
         with pytest.raises(BackendError) as exc_info:
             backend.drain_tracked(REG, ["s1"])
         assert exc_info.value.is_transient
+        assert exc_info.value._drained_keys == set()
         client.unlink.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("replies", "unlinks", "deleted"),
+        [
+            pytest.param(
+                [[b"user:1", b"user:2"], RedisConnectionError("lost")], [], {"user:1", "user:2"}, id="second-script-call"
+            ),
+            pytest.param([[b"user:1", b"user:2"], "not a list"], [], {"user:1", "user:2"}, id="unexpected-reply"),
+            pytest.param(
+                [[b"user:1"]],
+                [2, RedisConnectionError("lost")],
+                {"user:1", "user:s1", "user:s2"},
+                id="second-straggler-batch",
+            ),
+        ],
+    )
+    def test_failure_part_way_carries_the_deleted_keys_unseen(self, monkeypatch, caplog, replies, unlinks, deleted):
+        """The error names every key a completed command deleted, and no other, where only code can read them."""
+        monkeypatch.setattr(provider_module, "_DRAIN_CHUNK", 2)
+        backend, client, _ = _drain_backend(*replies)
+        client.unlink.side_effect = unlinks
+        local = ["user:s1", "user:s2", "user:s3"]
+        with caplog.at_level(logging.DEBUG), pytest.raises(BackendError) as exc_info:
+            backend.drain_tracked(REG, local)
+        error = exc_info.value
+        assert error._drained_keys == deleted
+        rendered = "".join(traceback.format_exception(error))
+        for text in (
+            str(error),
+            repr(error),
+            error.message,
+            repr(error.args),
+            rendered,
+            redact_error_for_log(error),
+            caplog.text,
+        ):
+            assert "user:" not in text
 
 
 @pytest.mark.unit

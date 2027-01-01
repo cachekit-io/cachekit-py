@@ -3446,8 +3446,11 @@ def create_cache_wrapper(
         for this function is deleted from L2, plus the keys this process knows that the
         registry missed. The backend scopes the registry and its keys to the calling tenant,
         and only the calling tenant's _cached_keys entries go to the drain; other tenants'
-        entries are handled as in _local_invalidate_all(). Any failure falls back to
-        _local_invalidate_all().
+        entries are handled as in _local_invalidate_all(). A failed drain falls back to
+        _local_invalidate_all(); a failed drain of the legacy set only logs a WARNING, and the
+        primary drain's result still applies. Either way, the keys the error says the drain had
+        deleted (BackendError._drained_keys) leave L1: other wrappers of the function share it, and
+        no later drain can name those keys.
 
         The trim keeps every entry _record records while the drain is in flight. Such an entry
         may carry a value written after the drain unlinked it, and if that write's track_key
@@ -3475,10 +3478,12 @@ def create_cache_wrapper(
                 if _legacy_registry_id is not None:
                     # Its own try: the primary drain already deleted keys that other wrappers
                     # may hold in the shared L1, so its result must still be applied below.
-                    # A failed legacy drain leaves its members in the old set for the next one.
+                    # A failed legacy drain leaves the members whose keys it had not deleted in the
+                    # old set for the next one.
                     try:
                         deleted |= _backend.drain_tracked(_legacy_registry_id, ())  # type: ignore[union-attr]
                     except Exception as e:
+                        deleted |= getattr(e, "_drained_keys", frozenset())
                         _logger.warning("Legacy key registry drain failed: %s", redact_error_for_log(e))
                 # Trim BEFORE evicting: _put_l1 puts then records, so a concurrent write can
                 # never leave an L1 entry whose key is no longer in _cached_keys.
@@ -3492,6 +3497,8 @@ def create_cache_wrapper(
                 # deletes are not the last: the move and the eviction of what was recorded since the
                 # drain began, below, still run.
                 _logger.warning("Key registry drain failed, invalidating local keys only: %s", redact_error_for_log(e))
+                if _l1_cache:  # before the fallback, which can spend a round trip per key
+                    _l1_cache.invalidate_many(getattr(e, "_drained_keys", frozenset()))
                 _local_invalidate_all()
             if _l1_cache:
                 _move_then_evict(evict, watch)

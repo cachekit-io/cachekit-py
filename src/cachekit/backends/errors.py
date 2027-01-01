@@ -7,6 +7,7 @@ Redis-specific exception handling. cachekit does not retry a failed request.
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from enum import Enum
 from typing import Optional
 
@@ -73,6 +74,10 @@ class BackendError(Exception):
         ...         key="user:123"
         ...     )
     """
+
+    # Raw keys a registry drain had deleted when it failed, for the caller's L1 eviction. Internal, and
+    # kept out of the message and repr: cache keys embed caller-supplied identifiers (CWE-532).
+    _drained_keys: AbstractSet[str] = frozenset()
 
     def __init__(
         self,
