@@ -35,7 +35,7 @@ How the default `StandardSerializer` (MessagePack) and `AutoSerializer` handle P
 | `UUID` | Raises `TypeError` | Preserved |
 | `numpy.ndarray` | Not supported | Preserved (zero-copy binary) |
 | `pandas.DataFrame` | Not supported | Preserved (columnar format), top-level value only |
-| `pandas.Series` | Not supported | Preserved, top-level value only |
+| `pandas.Series` | Not supported | Preserved, top-level value only; sub-microsecond `datetime64[ns]` values are refused |
 
 A pandas `Timestamp` is a `datetime` and is stored as one: it reads back as a `datetime`, exact to the microsecond. A `Timestamp` with non-zero nanoseconds raises `TypeError` at write, bare or inside any container, because the read would drop them and return another value. Round it first (`ts.floor("us")`) or cache its int nanoseconds (`ts.value`). `pd.NaT` is written without an error, but no read can parse it, so every read of it raises `SerializationError`, a miss under `@cache`.
 
@@ -67,7 +67,7 @@ These markers are Python-specific — other language SDKs (Rust, TypeScript, PHP
 
 `import cachekit` never imports numpy, pandas or pyarrow, even when they are installed. Writing an array, DataFrame or Series uses the module your code already imported. The first read of such an entry in a process imports the module it needs, so that read pays the import cost once. If that module is missing or fails to import, the read raises `SerializationError`, whose message names `pip install 'cachekit[data]'`, so a caller that treats `SerializationError` as a miss recomputes.
 
-Without pyarrow, DataFrames use the columnar MessagePack format. If pyarrow is installed but fails to import, the first DataFrame write or Arrow read on each `AutoSerializer` logs a warning on the `cachekit.serializers.auto_serializer` logger. New DataFrames are then written in the columnar format, and reading an Arrow entry raises `SerializationError`.
+Without pyarrow, DataFrames use the columnar MessagePack format. That format and a Series store `datetime64[ns]` values as `Timestamp`s, so one with a sub-microsecond part raises `TypeError` at write. With pyarrow installed, a DataFrame uses the Arrow format, which keeps nanoseconds. If pyarrow is installed but fails to import, the first DataFrame write or Arrow read on each `AutoSerializer` logs a warning on the `cachekit.serializers.auto_serializer` logger. New DataFrames are then written in the columnar format, and reading an Arrow entry raises `SerializationError`.
 
 ## Set Size Bound
 

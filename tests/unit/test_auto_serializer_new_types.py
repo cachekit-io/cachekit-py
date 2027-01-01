@@ -1034,6 +1034,58 @@ class TestPythonicSerializerAlias:
         assert isinstance(s, AutoSerializer)
 
 
+def _columnar_serializer() -> AutoSerializer:
+    serializer = AutoSerializer(enable_integrity_checking=False)
+    serializer._arrow_serializer = None  # force the msgpack-columnar DataFrame fallback path
+    return serializer
+
+
+class TestColumnarDatetime64Nanoseconds:
+    """A datetime64[ns] Series, and a DataFrame column without pyarrow, are written element by element as Timestamps, so
+    the sub-microsecond refusal covers them. The Arrow DataFrame path stores the dtype and keeps nanoseconds."""
+
+    @pytest.mark.parametrize("shape", ["series", "dataframe"])
+    def test_sub_microsecond_values_are_refused_at_write(self, shape: str) -> None:
+        pd = pytest.importorskip("pandas")
+        series = pd.Series(["2026-01-01T00:00:00", "2026-01-01T00:00:00.000000001"], dtype="datetime64[ns]")
+        value = series if shape == "series" else series.to_frame("t")
+
+        with pytest.raises(TypeError, match=r"cannot store this Timestamp: .*sub-microsecond precision is not kept"):
+            _columnar_serializer().serialize(value)
+
+    @pytest.mark.parametrize(
+        "shape, payload",
+        [
+            (
+                "series",
+                b"\x84\xa4name\xa1t\xa5index\xc0\xa4type\xa6object\xa4data\x92" + _MICRO_MARKER + b"\xc0",
+            ),
+            (
+                "dataframe",
+                b"\x83\xa7columns\x91\xa1t\xa5index\xc0\xa4data\x81\xa1t\x82\xa4type\xa6object\xa4data\x92"
+                + _MICRO_MARKER
+                + b"\xc0",
+            ),
+        ],
+    )
+    def test_whole_microsecond_values_write_the_bytes_they_always_have(self, shape: str, payload: bytes) -> None:
+        pd = pytest.importorskip("pandas")
+        series = pd.Series(["2026-01-01T12:00:00.123456", None], dtype="datetime64[ns]", name="t")
+        value = series if shape == "series" else series.to_frame()
+
+        assert _columnar_serializer().serialize(value)[0] == payload
+
+    def test_the_arrow_path_keeps_nanoseconds(self) -> None:
+        pd = pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        serializer = AutoSerializer()
+        frame = pd.DataFrame({"t": pd.Series(["2026-01-01T00:00:00.000000001", None], dtype="datetime64[ns]")})
+
+        result = serializer.deserialize(*serializer.serialize(frame))
+
+        pd.testing.assert_frame_equal(result, frame, check_exact=True)
+
+
 class TestColumnarFallbackExtensionDtypes:
     """The no-pyarrow columnar DataFrame fallback (_serialize_dataframe) must handle
     pandas nullable/extension dtypes without crashing (#160). Round-trip is lossy on
