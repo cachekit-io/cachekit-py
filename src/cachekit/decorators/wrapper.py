@@ -93,7 +93,7 @@ def _resolve_lazy_backend() -> BaseBackend:
     takes effect regardless of whether it ran before or after the module holding
     the decorated function was imported. The first call's result is kept for the
     life of the wrapper and shared by every later call (_pin_backend; an earlier
-    invalidation uses its result once and drops it), so it must not capture
+    invalidation never pins one), so it must not capture
     anything request-scoped — the env-resolved Redis backend reads the tenant per
     operation for exactly this reason.
     """
@@ -964,6 +964,7 @@ def create_cache_wrapper(
     # Store backend and handler type for consistent access
     # If explicit backend provided, use it; otherwise get from provider on first use
     _backend = backend if backend is not None else None
+    _provided: tuple[object, BaseBackend] | None = None  # (provider, its backend), for _resolve_unpinned only
     _handler_backend = None  # the backend operation_handler's StandardCacheHandler was built for
     # Guards what the first call settles (_pin_backend, _settle_zero_config). One per process: see invalidation._pid_lock.
     _settle_locks: dict[int, threading.Lock] = {}
@@ -1987,15 +1988,27 @@ def create_cache_wrapper(
         whatever arguments they were spelled with (ObjectCache, "Lock-free hits").
         The epochs move first (see _stripes); _invalidate_key, _drain_all and _local_invalidate_all
         move them again between their L2 and L1 deletes.
-        Returns the current-format key's outcome (see _invalidate_keys); None for all."""
+        Returns the current-format key's outcome (see _invalidate_keys), FAILED if it failed on either of two
+        backends; None for all."""
         _move_epochs(cache_keys)
         try:
             if cache_keys is None:
                 _drain_all(target)
-                return None
-            return _invalidate_keys(target, undeleted, cache_keys)
+                outcome = None
+            else:
+                outcome = _invalidate_keys(target, undeleted, cache_keys)
         finally:
             _forget_flights(cache_keys)
+
+        # A first call pinned another backend during an early invalidation, and may have read an entry from
+        # before this invalidation there: delete from it too. Once at most, as a pinned backend never changes.
+        pinned = _backend
+        if pinned is None or pinned is target:
+            return outcome
+        if interop is not None:
+            ensure_interop_backend_compatible(pinned)
+        late = _delete_then_forget(pinned, InvalidationOutcome.FAILED, cache_keys)
+        return InvalidationOutcome.FAILED if outcome is InvalidationOutcome.FAILED else late
 
     def _l1_only_fill(cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any], memo_key: Hashable | None) -> Any:
         """Run the function for an L1-only miss and store its result, memoised under memo_key (see
@@ -3597,13 +3610,29 @@ def create_cache_wrapper(
             invalidation.publish(target, _registry_id, None if custom_key_func is not None else cache_keys[0])
         return outcome
 
+    def _resolve_unpinned() -> BaseBackend:
+        """_resolve_lazy_backend for an early invalidation, which a process that only invalidates repeats on
+        every one. The default provider returns one backend each time; any other may build a client per
+        get_backend(), so what it returned is reused while it is the provider and no default is set."""
+        nonlocal _provided
+        from ..backends.provider import DefaultBackendProvider
+        from ..config.decorator import get_default_backend
+
+        provider = get_backend_provider()
+        if get_default_backend() is not None or type(provider) is DefaultBackendProvider:
+            return _resolve_lazy_backend()
+        kept = _provided
+        if kept is None or kept[0] is not provider:
+            _provided = kept = (provider, provider.get_backend())
+        return kept[1]
+
     def _invalidation_target() -> tuple[BaseBackend | None, InvalidationOutcome]:
         """What an invalidation deletes from, and its outcome when no L2 delete returns normally.
 
         The pinned backend, else the one configured right now, resolved for this invalidation alone. It is
-        never kept, and a zero-config function is not settled: clearing a cache at startup, before the
-        application configures its backend, must not decide where its entries go. A call that pins another
-        backend meanwhile started after this invalidation did, so its entries are not this one's to delete.
+        never pinned, and a zero-config function is not settled: clearing a cache at startup, before the
+        application configures its backend, must not decide where its entries go. _delete_then_forget also
+        deletes from a backend that a call pins meanwhile.
 
         (None, NO_L2) for an L1-only function, or one that would be if called now; (None, FAILED) when the
         backend could not be resolved. Applies the interop guard reads and writes apply.
@@ -3614,7 +3643,7 @@ def create_cache_wrapper(
         target = _backend
         if target is None:
             try:
-                target = _resolve_lazy_backend()
+                target = _resolve_unpinned()
             except Exception as e:
                 # If backend creation fails, can't invalidate L2
                 _logger.debug("Failed to get backend for invalidation: %s", redact_error_for_log(e))

@@ -233,10 +233,12 @@ When first calls and `set_default_backend()` run at the same time on several thr
 one backend is pinned and every later call uses it.
 
 **An invalidation does not pin.** `invalidate_cache()`, `ainvalidate_cache()` or `cache_clear()`
-before the first call deletes from whatever backend is configured at that moment, for that one
-call; the function still uses the backend configured at its first call. So clearing a cache at
+before the first call deletes from whatever backend is configured at that moment; the function
+still uses the backend configured at its first call. So clearing a cache at
 startup, before `set_default_backend()`, is safe, but it clears the backend the environment
-names, not the one you set afterwards. Up to 0.26.0 it pinned the backend, or L1-only when
+names, not the one you set afterwards, and if that delete fails it is not retried there once
+another backend is set. An invalidation that overlaps the first call also deletes from the
+backend that call pins. Up to 0.26.0 it pinned the backend, or L1-only when
 nothing was configured, and the later default was ignored:
 
 ```python

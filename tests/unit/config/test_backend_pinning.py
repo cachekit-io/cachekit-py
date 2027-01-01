@@ -18,8 +18,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from cachekit import cache
+from cachekit.backends.provider import BackendProviderInterface
 from cachekit.config.decorator import set_default_backend
 from cachekit.decorators.wrapper import InvalidationOutcome
+from cachekit.di import DIContainer
 
 _names = itertools.count()
 
@@ -208,34 +210,36 @@ class TestInvalidationDoesNotPin:
 
     @both_forms
     @both_kinds
-    def test_backend_pinned_meanwhile_keeps_its_records(
+    def test_it_also_clears_a_backend_pinned_meanwhile(
         self, env_type: type[_DictBackend], args: tuple[int, ...], use_env: Any
     ) -> None:
-        """A first call pins another backend while the invalidation is deleting from the environment's. What
-        that call wrote stays tracked: the next whole-function invalidation is what deletes it."""
+        """A first call pins another backend while the invalidation deletes from the environment's, and reads an
+        entry from before the invalidation there. Once the invalidation returns, no call is served that entry."""
         env, chosen = env_type(), _DictBackend()
         use_env(lambda: env)
-        wrapped, _ = _counted(False)
+        fn = _unique(lambda x: versions[x])
+        versions = {1: "old", 2: "old"}
+        cache(backend=chosen)(fn)(1)
+        wrapped: Any = cache(fn)
         env.fail_deletes = True
         wrapped.invalidate_cache(1)  # tracked for retry, so a whole-function delete has a key to send
         env.fail_deletes = False
 
-        def first_calls() -> None:
+        def first_call() -> None:
             env.on_delete = None
             set_default_backend(chosen)
-            wrapped(1)
-            wrapped(2)
+            assert wrapped(1) == "old"
 
-        env.on_delete = first_calls
-        wrapped.invalidate_cache(*args)
-        assert len(chosen.store) == 2
-
-        wrapped.invalidate_cache()
+        env.on_delete = first_call
+        versions[1] = "new"
+        outcome = wrapped.invalidate_cache(*args)
+        assert outcome is (InvalidationOutcome.SUCCEEDED if args else None)
         assert not chosen.store
+        assert wrapped(1) == "new"
 
     @both_forms
-    def test_backend_pinned_while_it_resolves_keeps_its_records(self, args: tuple[int, ...], use_env: Any) -> None:
-        """As above, with the first calls complete before the invalidation reads any record."""
+    def test_backend_pinned_while_it_resolves_keeps_its_other_records(self, args: tuple[int, ...], use_env: Any) -> None:
+        """What a concurrent first call wrote stays tracked until deleted, wherever the invalidation started."""
         env, chosen = _DictBackend(), _DictBackend()
         wrapped, _ = _counted(False)
 
@@ -247,10 +251,46 @@ class TestInvalidationDoesNotPin:
 
         use_env(build)
         wrapped.invalidate_cache(*args)
-        assert len(chosen.store) == 2
-
+        assert len(chosen.store) == (1 if args else 0)
         wrapped.invalidate_cache()
         assert not chosen.store
+
+    @both_paths
+    async def test_failure_on_either_backend_is_reported(self, is_async: bool, use_env: Any) -> None:
+        env, chosen = _DictBackend(), _DictBackend()
+        use_env(lambda: env)
+        wrapped, _ = _counted(is_async)
+
+        def first_call() -> None:
+            env.on_delete = None
+            set_default_backend(chosen)
+            # Off the event loop in both cases: an async invalidation deletes in a worker thread.
+            asyncio.run(wrapped(1)) if is_async else wrapped(1)
+
+        env.on_delete, env.fail_deletes = first_call, True
+        assert await _settle(wrapped.invalidate_cache(1)) is InvalidationOutcome.FAILED
+        assert not chosen.store
+
+    def test_a_provider_builds_one_backend_for_every_early_invalidation(self, nothing_configured: MagicMock) -> None:
+        """A process that only invalidates never pins, and a provider may build a client per get_backend()."""
+        built: list[_DictBackend] = []
+
+        class _Provider(BackendProviderInterface):
+            def get_backend(self) -> _DictBackend:
+                built.append(_DictBackend())
+                return built[-1]
+
+        DIContainer()._singletons[BackendProviderInterface] = _Provider()
+        wrapped, _ = _counted(False)
+        for x in range(5):
+            wrapped.invalidate_cache(x)
+        assert len(built) == 1
+        assert len(built[0].deleted) == 5
+
+        chosen = _DictBackend()
+        set_default_backend(chosen)
+        wrapped.invalidate_cache(1)
+        assert len(chosen.deleted) == 1  # the kept one never outranks a default
 
 
 @pytest.mark.unit
