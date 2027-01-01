@@ -7,22 +7,30 @@ over a local Redis, so a change in host load hits both alike. What the other thr
 answer, so measure both kinds:
 
   cache:N  N more threads make the same cached call. Holding the GIL makes their calls take turns, so
-           too high a threshold shows here as a higher p50 and a lower rate. Arms swap every 40 ms.
+           too high a threshold shows here as a higher p50 and a lower rate. Arms swap every 100 ms.
   busy:N   N threads run Python without pause. Releasing the GIL can cost a whole switch interval
            (5 ms) to get it back, so too low a threshold shows here in the storage call's mean and p99.
            Arms swap on every call. busy:0 is the single-threaded case.
 
 Arms: ``base``, ``base2`` (the same build again: its deltas are the host's noise) and ``head``. Each
 line gives one metric for base and the other arm, and the change with a bootstrap 95% CI over rounds
-(a round is one block of each arm, in random order; consecutive rounds are grouped, at most 200 groups); ``*`` marks a CI that excludes 0. ``call`` is the
-decorated call and ``storage`` the ByteStorage call inside it. ``storage max`` for a size that holds
-the GIL is the longest that call kept every other thread waiting.
+(a round is one block of each arm, in random order; consecutive rounds are grouped, at most 200
+groups); ``*`` marks a CI that excludes 0. ``call`` is the decorated call and ``storage`` the
+ByteStorage call inside it. A p99 from fewer than 2,000 calls is marked ``(few)``: treat it as
+unknown. ``storage max`` for a size that holds the GIL is the longest that call kept every other
+thread waiting.
 
-Run from a checkout after ``uv sync``, with a Redis you can fill (give it a maxmemory and an LRU policy)::
+Run from a checkout after ``uv sync``, with a Redis you can fill, over a Unix socket: on TCP loopback
+Linux can drop part of a 1 MB set from a full receive queue, and the retries stall one call for seconds::
 
-  REDIS_URL=redis://127.0.0.1:6399/0 uv run python tests/performance/gil_release_bench.py \\
+  redis-server --port 0 --unixsocket /tmp/gil.sock --save "" --maxmemory 256mb --maxmemory-policy allkeys-lru &
+  REDIS_URL=unix:///tmp/gil.sock uv run python tests/performance/gil_release_bench.py \\
       --base ../base/src/cachekit/_rust_serializer.cpython-314-x86_64-linux-gnu.so \\
       --siblings cache:4 --op set --sizes 8191 16384 --seconds 20
+
+Every call counts. A block stops starting calls at its deadline and lets the started ones finish before
+the arm changes, so none spans two arms. Dropping the calls that did would drop slow ones first, and so
+flatter both the p99 and the slower arm.
 
 Manual: needs a GIL build. Repeat a run before trusting a lone ``*``: one in twenty is chance. A
 shift of up to 3% in ``storage`` that is the same at every size is not evidence either: an unused
@@ -32,9 +40,9 @@ function added to one build moved it that much, because it moved the LZ4 loop wi
 from __future__ import annotations
 
 import argparse
-import bisect
 import importlib.util
 import itertools
+import json
 import os
 import random
 import shutil
@@ -43,33 +51,37 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
-from large_payload_bench import WORDS
 
-BLOCK_SECONDS = 0.04
+BLOCK_SECONDS = 0.1
+MIN_CALLS_FOR_P99 = 2000
 RESAMPLES = 400
 MAX_GROUPS = 200
+WORDS = (
+    "trial sleep anxiety stress cortisol quality participants intervention control group baseline weeks "
+    "significant reduction effect size interval systematic review bias risk outcome measure questionnaire"
+).split()
 now = time.perf_counter
 
 
 class Timed:
-    """A ByteStorage that logs (start, end) of each call, as the decorated call makes it."""
+    """A ByteStorage that logs the duration of each call, as the decorated call makes it."""
 
-    def __init__(self, storage: Any, log: list[tuple[float, float]]) -> None:
+    def __init__(self, storage: Any, log: list[float]) -> None:
         self.storage, self.log = storage, log
 
     def store(self, *args: Any) -> bytes:
         start = now()
         result = self.storage.store(*args)
-        self.log.append((start, now()))
+        self.log.append(now() - start)
         return result
 
     def retrieve_data(self, *args: Any) -> bytes:
         start = now()
         result = self.storage.retrieve_data(*args)
-        self.log.append((start, now()))
+        self.log.append(now() - start)
         return result
 
 
@@ -106,6 +118,15 @@ def spin(stop: list[int]) -> None:
             pass
 
 
+class Block(NamedTuple):
+    """One arm's turn: how long it took, and the durations of its calls in microseconds."""
+
+    arm: str
+    elapsed: float
+    calls: np.ndarray
+    storage: np.ndarray
+
+
 def measure(
     fn: Callable[[int], object],
     op: str,
@@ -114,95 +135,98 @@ def measure(
     seconds: float,
     install: Callable[[str], None],
     arms: list[str],
-) -> tuple[list[tuple[str, float, float]], list[tuple[float, float]]]:
-    """Run one size; returns (arm, start, end) per block and (start, end) per decorated call."""
+    storage_log: list[float],
+) -> list[Block]:
+    """Run one size and return its blocks."""
     fresh = itertools.count(1000)
-    blocks: list[tuple[str, float, float]] = []
-    logs: list[list[tuple[float, float]]] = []
+    call_log: list[float] = []
     stop: list[int] = []
-    rng = random.Random()
+    deadline = 0.0
+    gate = threading.Barrier(siblings + 2, timeout=120)  # a caller that died breaks it, instead of hanging the run
     for key in range(siblings + 1):
         fn(key)
 
-    def call(key: int, log: list[tuple[float, float]]) -> None:
+    def call(key: int) -> None:
         arg = key if op == "hit" else next(fresh)
         start = now()
         fn(arg)
-        log.append((start, now()))
+        call_log.append(now() - start)
 
     def caller(key: int) -> None:
-        log: list[tuple[float, float]] = []
-        logs.append(log)
-        while not stop:
-            call(key, log)
+        while True:
+            gate.wait()
+            if stop:
+                return
+            while now() < deadline:
+                call(key)
+            gate.wait()
 
     if kind == "cache":
-        threads = [threading.Thread(target=caller, args=(key,)) for key in range(siblings + 1)]
+        threads = [threading.Thread(target=caller, args=(key,), daemon=True) for key in range(siblings + 1)]
     else:
-        threads = [threading.Thread(target=spin, args=(stop,)) for _ in range(siblings)]
-        logs.append([])
+        threads = [threading.Thread(target=spin, args=(stop,), daemon=True) for _ in range(siblings)]
     for thread in threads:
         thread.start()
+    blocks: list[Block] = []
+    rng = random.Random()
     end = now() + seconds
     while now() < end:
         for arm in rng.sample(arms, len(arms)):
             install(arm)
+            call_log.clear()
+            storage_log.clear()
             start = now()
             if kind == "cache":
-                time.sleep(BLOCK_SECONDS)
+                deadline = start + BLOCK_SECONDS
+                gate.wait()  # starts the callers
+                gate.wait()  # returns once each has finished its last call
             else:
-                call(0, logs[0])
-            blocks.append((arm, start, now()))
+                call(0)
+            elapsed = now() - start
+            if len(storage_log) != len(call_log):
+                raise SystemExit(f"{len(call_log)} calls made {len(storage_log)} ByteStorage calls; expected one each")
+            blocks.append(Block(arm, elapsed, np.array(call_log) * 1e6, np.array(storage_log) * 1e6))
     stop.append(1)
+    if kind == "cache":
+        gate.wait()
     for thread in threads:
         thread.join()
-    return blocks, [span for log in logs for span in log]
+    return blocks
 
 
-def per_block(blocks: list[tuple[str, float, float]], spans: list[tuple[float, float]]) -> list[np.ndarray]:
-    """Durations in microseconds by block; a span that crosses an arm swap is dropped."""
-    starts = [start for _, start, _ in blocks]
-    out: list[list[float]] = [[] for _ in blocks]
-    for start, end in spans:
-        i = bisect.bisect_right(starts, start) - 1
-        if i >= 0 and end <= blocks[i][2]:
-            out[i].append((end - start) * 1e6)
-    return [np.array(block) for block in out]
+def report(label: str, blocks: list[Block]) -> None:
+    def calls(group: list[Block]) -> np.ndarray:
+        return np.concatenate([block.calls for block in group])
 
+    def storage(group: list[Block]) -> np.ndarray:
+        return np.concatenate([block.storage for block in group])
 
-def report(label: str, blocks: list[tuple[str, float, float]], calls: list[np.ndarray], storage: list[np.ndarray]) -> None:
-    def arm_blocks(arm: str, data: list[np.ndarray]) -> list[np.ndarray]:
-        return [data[i] for i, block in enumerate(blocks) if block[0] == arm]
-
-    metrics = {
-        "call p50": (calls, lambda v, rounds: np.percentile(v, 50)),
-        "call p99": (calls, lambda v, rounds: np.percentile(v, 99)),
-        "calls/block": (calls, lambda v, rounds: len(v) / rounds),
-        "storage mean": (storage, lambda v, rounds: v.mean()),
-        "storage p50": (storage, lambda v, rounds: np.percentile(v, 50)),
-        "storage p99": (storage, lambda v, rounds: np.percentile(v, 99)),
+    metrics: dict[str, Callable[[list[Block]], float]] = {
+        "call p50": lambda group: float(np.percentile(calls(group), 50)),
+        "call p99": lambda group: float(np.percentile(calls(group), 99)),
+        "calls/s": lambda group: len(calls(group)) / sum(block.elapsed for block in group),
+        "storage mean": lambda group: float(storage(group).mean()),
+        "storage p50": lambda group: float(np.percentile(storage(group), 50)),
+        "storage p99": lambda group: float(np.percentile(storage(group), 99)),
     }
     rng = np.random.default_rng(1)
+    base = [block for block in blocks if block.arm == "base"]
+    # Resample runs of consecutive rounds, so slow drift widens the interval.
+    groups = np.array_split(np.arange(len(base)), min(len(base), MAX_GROUPS))
+    picks = [[i for g in rng.integers(len(groups), size=len(groups)) for i in groups[g]] for _ in range(RESAMPLES)]
     for arm in ("base2", "head"):
-        for name, (data, stat) in metrics.items():
-            old, new = arm_blocks("base", data), arm_blocks(arm, data)
-            rounds = len(old)
-            a, b = stat(np.concatenate(old), rounds), stat(np.concatenate(new), rounds)
-            # Resample runs of consecutive rounds, so slow drift widens the interval.
-            spans = np.array_split(np.arange(rounds), min(rounds, MAX_GROUPS))
-            old, new = ([np.concatenate([side[i] for i in span]) for span in spans] for side in (old, new))
-            deltas = []
-            for _ in range(RESAMPLES):
-                pick = rng.integers(len(spans), size=len(spans))
-                was = stat(np.concatenate([old[i] for i in pick]), rounds)
-                deltas.append(100 * (stat(np.concatenate([new[i] for i in pick]), rounds) / was - 1))
+        other = [block for block in blocks if block.arm == arm]
+        n = len(calls(other))
+        for name, stat in metrics.items():
+            was, is_now = stat(base), stat(other)
+            deltas = [100 * (stat([other[i] for i in pick]) / stat([base[i] for i in pick]) - 1) for pick in picks]
             lo, hi = np.percentile(deltas, [2.5, 97.5])
-            mark = "*" if lo > 0 or hi < 0 else ""
-            n = sum(map(len, new))
+            mark = ("*" if lo > 0 or hi < 0 else "") + (" (few)" if name.endswith("p99") and n < MIN_CALLS_FOR_P99 else "")
+            change = 100 * (is_now / was - 1)
             print(
-                f"{label} {arm:5} {name:12} n={n:6} {a:9.1f} -> {b:9.1f} {100 * (b / a - 1):+7.1f}% [{lo:+7.1f}, {hi:+7.1f}]{mark}"
+                f"{label} {arm:5} {name:12} n={n:6} {was:9.1f} -> {is_now:9.1f} {change:+7.1f}% [{lo:+7.1f}, {hi:+7.1f}]{mark}"
             )
-        print(f"{label} {arm:5} storage max  {max(v.max() for v in arm_blocks(arm, storage) if len(v)):.1f}")
+        print(f"{label} {arm:5} storage max  {storage(other).max():.1f}")
 
 
 def main() -> None:
@@ -214,19 +238,20 @@ def main() -> None:
     parser.add_argument("--kind", choices=("text", "bin"), default="text")
     parser.add_argument("--sizes", type=int, nargs="+", default=[1024, 8191, 8192, 65536])
     parser.add_argument("--seconds", type=float, default=15.0, help="per size")
+    parser.add_argument("--raw", help="append each block to this file as a JSON line, to pool several processes")
     args = parser.parse_args()
     if not getattr(sys, "_is_gil_enabled", lambda: True)():
         raise SystemExit("the GIL is off: there is nothing to measure")
     redis_url = os.environ.get("REDIS_URL")
     if not redis_url:
-        raise SystemExit("set REDIS_URL to a Redis this run can fill, for example redis://127.0.0.1:6399/0")
+        raise SystemExit("set REDIS_URL to a Redis this run can fill, for example unix:///tmp/gil.sock")
 
     import cachekit.serializers as serializers
     from cachekit import _rust_serializer, cache
     from cachekit.backends.redis import RedisBackend
     from cachekit.config.nested import L1CacheConfig
 
-    log: list[tuple[float, float]] = []
+    log: list[float] = []
     candidate = args.candidate or _rust_serializer.__file__
     with tempfile.TemporaryDirectory() as directory:
         builds = {"base": args.base, "base2": args.base, "head": candidate}
@@ -245,8 +270,7 @@ def main() -> None:
 
         l1 = L1CacheConfig(enabled=False)
         fn = cache(backend=backend, ttl=3600, namespace=f"gil{os.getpid()}-{size}", l1=l1)(body)
-        log.clear()
-        blocks, calls = measure(
+        blocks = measure(
             fn,
             args.op,
             kind,
@@ -254,17 +278,20 @@ def main() -> None:
             args.seconds,
             lambda arm: setattr(serializer, "_byte_storage", timed[arm]),
             list(timed),
+            log,
         )
         primed = int(count) + 1
-        expected = primed if args.op == "hit" else primed + len(calls)
+        expected = primed + (sum(len(block.calls) for block in blocks) if args.op == "set" else 0)
         if len(computed) != expected:
             raise SystemExit(
                 f"{size}: {len(computed)} computes, expected {expected}: some calls did not take the {args.op} path"
             )
-        if not log:
-            raise SystemExit("the decorated function did not use the swapped ByteStorage")
-        label = f"{args.siblings:8} {args.op} {args.kind:4} {size:8}"
-        report(label, blocks, per_block(blocks, calls), per_block(blocks, log))
+        if args.raw:
+            with open(args.raw, "a", encoding="utf-8") as out:
+                for block in blocks:
+                    row = [args.siblings, args.op, args.kind, size, block.arm, round(block.elapsed, 6)]
+                    out.write(json.dumps([*row, block.calls.round(1).tolist(), block.storage.round(2).tolist()]) + "\n")
+        report(f"{args.siblings:8} {args.op} {args.kind:4} {size:8}", blocks)
 
 
 if __name__ == "__main__":
