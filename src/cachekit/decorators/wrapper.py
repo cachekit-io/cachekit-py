@@ -91,8 +91,9 @@ def _resolve_lazy_backend() -> BaseBackend:
 
     Consulted at FIRST CALL, not at decoration, so ``set_default_backend()``
     takes effect regardless of whether it ran before or after the module holding
-    the decorated function was imported. The result is kept for the
-    life of the wrapper and shared by every later call, so it must not capture
+    the decorated function was imported. The first call's result is kept for the
+    life of the wrapper and shared by every later call (_pin_backend; an earlier
+    invalidation uses its result once and drops it), so it must not capture
     anything request-scoped — the env-resolved Redis backend reads the tenant per
     operation for exactly this reason.
     """
@@ -964,16 +965,35 @@ def create_cache_wrapper(
     # If explicit backend provided, use it; otherwise get from provider on first use
     _backend = backend if backend is not None else None
     _handler_backend = None  # the backend operation_handler's StandardCacheHandler was built for
+    # Guards what the first call settles (_pin_backend, _settle_zero_config). One per process: see invalidation._pid_lock.
+    _settle_locks: dict[int, threading.Lock] = {}
     # The report this wrapper times its backed-mode L1 hits into, set wherever _backend is: here for an explicit
-    # backend, in _install_cache_handler for one a call resolves, and in invalidate_cache/ainvalidate_cache.
+    # backend, in _install_cache_handler for one a call resolves.
     _l1_latency = None if backend is None else _latency_report_of(backend)
+
+    def _pin_backend() -> None:
+        """Resolve the backend for a first call and keep it for the wrapper's life. Only a call does this: an
+        invalidation that runs earlier resolves one for itself (_invalidation_target).
+
+        Concurrent first calls each resolve, and the first to take the lock decides for all of them.
+        Resolving stays outside the lock because it can ping Redis: under it, every caller would wait out
+        every other one's timeout in turn. The default is read again under the lock, so one set while the
+        environment's backend was being built is used rather than lost for good.
+        """
+        nonlocal _backend
+        from ..config.decorator import get_default_backend
+
+        resolved = _resolve_lazy_backend()
+        with invalidation._pid_lock(_settle_locks):
+            if _backend is None:
+                default = get_default_backend()
+                _backend = default if default is not None else resolved
 
     def _install_cache_handler(resolved: BaseBackend) -> None:
         """Install a StandardCacheHandler for the resolved backend, building it only when that backend changed.
 
         Its other inputs (features.backpressure, ttl_refresh_threshold) are fixed per decorated
-        function, so building one per call was throwaway work on every backed call. Keyed on the
-        backend's identity, so a backend first resolved by invalidate_cache() still gets its handler.
+        function, so building one per call was throwaway work on every backed call.
         """
         nonlocal _handler_backend, _l1_latency
         if _handler_backend is not resolved:
@@ -1046,9 +1066,13 @@ def create_cache_wrapper(
     # Initialize key generator (uses Blake2b + pickle)
     key_generator = CacheKeyGenerator()
 
+    def _scope_of(target: BaseBackend | None) -> str:
+        """Key prefix ``target`` applies in THIS context ("" when it applies none)."""
+        return getattr(target, "key_prefix", None) or ""
+
     def _l2_scope() -> str:
-        """Key prefix the resolved backend applies in THIS context ("" when it applies none)."""
-        return getattr(_backend, "key_prefix", None) or ""
+        """_scope_of the resolved backend."""
+        return _scope_of(_backend)
 
     # Initialize serialization handler with encryption layer if requested
     # Serializer defines HOW to serialize (default=msgpack), encryption defines WHETHER to encrypt
@@ -1299,8 +1323,7 @@ def create_cache_wrapper(
     def _is_trackable() -> bool:
         """Whether the backend as RESOLVED so far keeps a server-side key registry.
 
-        Asked at call time: provider-backed decorators resolve _backend at first call, and a
-        fresh process whose first act is invalidate_cache() must still drain the registry.
+        Asked at call time: provider-backed decorators resolve _backend at first call.
         """
         return _backend is not None and supports_key_tracking(_backend)
 
@@ -1954,9 +1977,11 @@ def create_cache_wrapper(
         _flights.forget(cache_keys)
         _thread_flights.forget(cache_keys)
 
-    def _delete_then_forget(cache_keys: list[str] | None) -> InvalidationOutcome | None:
-        """Delete these keys (all, for None), then forget their calls in flight: a call made before the
-        delete ended may have read the old entry. One call, so the forgets run after the delete wherever
+    def _delete_then_forget(
+        target: BaseBackend | None, undeleted: InvalidationOutcome, cache_keys: list[str] | None
+    ) -> InvalidationOutcome | None:
+        """Delete these keys (all, for None) from target (see _invalidation_target) and L1, then forget
+        their calls in flight: a call made before the delete ended may have read the old entry. One call, so the forgets run after the delete wherever
         the delete runs, even in a worker an async caller stopped waiting for. An invalidation can be an
         erasure, and the memo holds the arguments it was given: deleting an entry drops its memo slots,
         whatever arguments they were spelled with (ObjectCache, "Lock-free hits").
@@ -1966,9 +1991,9 @@ def create_cache_wrapper(
         _move_epochs(cache_keys)
         try:
             if cache_keys is None:
-                _drain_all()
+                _drain_all(target)
                 return None
-            return _invalidate_keys(cache_keys)
+            return _invalidate_keys(target, undeleted, cache_keys)
         finally:
             _forget_flights(cache_keys)
 
@@ -2106,8 +2131,6 @@ def create_cache_wrapper(
                 safe_url,
             )
 
-    _zero_config_locks: dict[int, threading.Lock] = {}  # one per process: see invalidation._pid_lock
-
     def _nothing_configured() -> bool:
         """No backend configured anywhere, so a zero-config candidate runs L1-only.
 
@@ -2131,10 +2154,10 @@ def create_cache_wrapper(
             return False
 
     def _settle_zero_config() -> None:
-        """Decide once whether this zero-config candidate runs L1-only, before its first call's lookup or
-        its first invalidation. The answer holds for the wrapper's life, as a resolved backend does."""
+        """Decide once whether this zero-config candidate runs L1-only, before its first call's lookup. The
+        answer holds for the wrapper's life, as a resolved backend does, so no invalidation decides it."""
         nonlocal _zero_config_pending
-        with invalidation._pid_lock(_zero_config_locks):
+        with invalidation._pid_lock(_settle_locks):
             if not _zero_config_pending:
                 return
             if _nothing_configured():
@@ -2240,8 +2263,6 @@ def create_cache_wrapper(
             # on the breaker every tenant of this function shares. "" until the backend is resolved;
             # the first call checks right after resolving it, below.
             _l2_scope()
-
-            nonlocal _backend
 
             # Interop fail-closed guard (CWE-636): a key-prefixing backend would make
             # this SDK read/write a key other SDKs cannot see. Re-checked on every call
@@ -2363,10 +2384,10 @@ def create_cache_wrapper(
 
             try:
                 if _backend is None:
-                    _backend = _resolve_lazy_backend()
+                    _pin_backend()
                     _l2_scope()  # first call: the tenant check above ran before the backend existed
 
-                _install_cache_handler(_backend)
+                _install_cache_handler(_backend)  # type: ignore[arg-type]  # pinned above
             except UnsupportedTenantError:
                 # From the first-call check above, or from a provider that checks the tenant while
                 # building the backend (RedisBackendProvider.get_backend): a caller bug, not a
@@ -2758,8 +2779,6 @@ def create_cache_wrapper(
             # outer finally resets the stats context.
             _l2_scope()
 
-            nonlocal _backend
-
             # Interop fail-closed guard (CWE-636): see sync_wrapper. Checked before
             # the L1 lookup once the backend is resolved; until then an interop call
             # skips L1 and is checked right after resolution, below, so backend
@@ -2859,7 +2878,7 @@ def create_cache_wrapper(
             # Initialize backend only when needed (lazy init for performance)
             if _backend is None:
                 try:
-                    _backend = _resolve_lazy_backend()
+                    _pin_backend()
                 except UnsupportedTenantError:
                     raise  # a caller bug, not a client failure: see sync_wrapper
                 except Exception as e:
@@ -2886,7 +2905,7 @@ def create_cache_wrapper(
                 asyncio.get_running_loop().run_in_executor(None, invalidation.start_listener, _backend)
             twin_key = _twin_key(args, kwargs)  # after the L1 lookup: an L1 hit records nothing
 
-            _install_cache_handler(_backend)
+            _install_cache_handler(_backend)  # type: ignore[arg-type]  # pinned above
 
             # Every concurrent miss on this key in this process shares one trip (single_flight). The
             # identity carries the backend's per-context key prefix and, in multi-tenant encryption,
@@ -3358,8 +3377,8 @@ def create_cache_wrapper(
         finally:
             _drain_watches.pop(owner, None)
 
-    def _delete_l2(keys: list[str]) -> tuple[set[str], Union[str, None]]:
-        """L2-delete ``keys``: return those not confirmed deleted, and the redacted error of a
+    def _delete_l2(target: BaseBackend, keys: list[str]) -> tuple[set[str], Union[str, None]]:
+        """Delete ``keys`` from ``target``: return those not confirmed deleted, and the redacted error of a
         multi-key call that fell back (rendered, so no traceback outlives it). Never raises.
 
         One multi-key call on a backend that has one. If that call raises as a whole, every
@@ -3367,21 +3386,33 @@ def create_cache_wrapper(
         cannot abort the sweep, and each key still gets its own verdict.
         """
         batch_error: Union[str, None] = None
-        if _supports_multi_delete(_backend):
+        if _supports_multi_delete(target):
             try:
-                return _backend._delete_many(keys), None
+                return target._delete_many(keys), None
             except Exception as e:
                 batch_error = redact_error_for_log(e)
         failed: set[str] = set()
         for key in keys:
             try:
-                _backend.delete(key)  # type: ignore[union-attr]
+                target.delete(key)  # type: ignore[union-attr]
             except Exception as e:
                 _logger.debug("Failed to delete L2 key %s: %s", redact_cache_key(key), redact_error_for_log(e))
                 failed.add(key)  # keep key tracked for retry
         return failed, batch_error
 
-    def _local_invalidate_all() -> None:
+    def _snap_records(target: BaseBackend | None) -> tuple[list[tuple[str, str]], bool]:
+        """The recorded entries, and whether they are ``target``'s to delete and trim.
+
+        They are not when a first call pinned another backend after this invalidation resolved ``target``:
+        that call's entries are in the pinned backend, and trimming them here would lose its only record of
+        them. Asked after the snapshot: an entry is recorded after its call pins, so one in the snapshot is
+        never taken for ``target``'s. With nothing pinned, the only entries are failed deletes kept for retry,
+        which an invalidation that has no target keeps too.
+        """
+        snap = list(_cached_keys)  # other threads add while this runs
+        return snap, target is not None and (_backend is None or _backend is target)
+
+    def _local_invalidate_all(target: BaseBackend | None) -> None:
         """Invalidate every key THIS process knows (_cached_keys): L2 delete, then trim, then L1.
 
         The whole-function path for backends without a key registry, and the fallback when a
@@ -3400,23 +3431,22 @@ def create_cache_wrapper(
         this record is the caller's only signal, and a per-key record would flood during an
         outage.
         """
-        scope = _l2_scope()
+        scope = _scope_of(target)
         failed = 0
         fallbacks, last_fallback = 0, ""
-        has_l2 = _backend is not None and not _l1_only_mode
         with _watch_records() as watch:
-            snap = list(_cached_keys)  # snapshot: other threads add while this runs
+            snap, owned = _snap_records(target)
             for start in range(0, len(snap), _DELETE_BATCH):
                 batch = snap[start : start + _DELETE_BATCH]
                 # Another tenant's L2 entry is not the caller's to delete: it stays tracked.
-                mine = [key for entry_scope, key in batch if entry_scope == scope]
-                undeleted, batch_error = _delete_l2(mine) if has_l2 and mine else (set(), None)
+                mine = [key for entry_scope, key in batch if owned and entry_scope == scope]
+                undeleted, batch_error = _delete_l2(target, mine) if target is not None and mine else (set(), None)
                 failed += len(undeleted)
                 if batch_error is not None:
                     fallbacks, last_fallback = fallbacks + 1, batch_error
                 for entry in batch:
                     entry_scope, key = entry
-                    if entry_scope == scope and key not in undeleted:
+                    if owned and entry_scope == scope and key not in undeleted:
                         _cached_keys.discard(entry)
                         if entry in watch:  # rewritten meanwhile: its new value may still be in L2
                             _cached_keys.add(entry)
@@ -3439,7 +3469,7 @@ def create_cache_wrapper(
             # ERROR, as for a single key: every failed entry may still be served from L2.
             _logger.error("Failed to delete %d L2 key(s); they stay tracked for the next invalidate_cache()", failed)
 
-    def _drain_all() -> None:
+    def _drain_all(target: BaseBackend | None) -> None:
         """Whole-function invalidation. Sync; ainvalidate_cache runs it via asyncio.to_thread.
 
         On a KeyTrackableBackend, drain the server-side registry: every key ANY process wrote
@@ -3460,24 +3490,24 @@ def create_cache_wrapper(
         """
         # The calling tenant's write-behind writes: dropped if queued, waited out if being sent, so no
         # write made before this call lands after its deletes.
-        scope = _l2_scope()
+        scope = _scope_of(target)
         _cancel_deferred(lambda entry: entry[0] == scope, whole_function=True)
-        if not _is_trackable():
-            _local_invalidate_all()
+        if target is None or not supports_key_tracking(target):
+            _local_invalidate_all(target)
             return
         drained = False
         with _watch_records() as watch:  # opened before the snapshot: later records are watched
             evict: set[str] = set()
             try:
-                snap = set(_cached_keys)  # this process's view, taken before the drain
-                mine = {entry for entry in snap if entry[0] == scope}
-                deleted = _backend.drain_tracked(_registry_id, {key for _, key in mine})  # type: ignore[union-attr]
+                snap, owned = _snap_records(target)  # type: ignore[arg-type]  # before the drain
+                mine = {entry for entry in snap if owned and entry[0] == scope}
+                deleted = target.drain_tracked(_registry_id, {key for _, key in mine})
                 if _legacy_registry_id is not None:
                     # Its own try: the primary drain already deleted keys that other wrappers
                     # may hold in the shared L1, so its result must still be applied below.
                     # A failed legacy drain leaves its members in the old set for the next one.
                     try:
-                        deleted |= _backend.drain_tracked(_legacy_registry_id, ())  # type: ignore[union-attr]
+                        deleted |= target.drain_tracked(_legacy_registry_id, ())
                     except Exception as e:
                         _logger.warning("Legacy key registry drain failed: %s", redact_error_for_log(e))
                 # Trim BEFORE evicting: _put_l1 puts then records, so a concurrent write can
@@ -3492,11 +3522,11 @@ def create_cache_wrapper(
                 # deletes are not the last: the move and the eviction of what was recorded since the
                 # drain began, below, still run.
                 _logger.warning("Key registry drain failed, invalidating local keys only: %s", redact_error_for_log(e))
-                _local_invalidate_all()
+                _local_invalidate_all(target)  # type: ignore[arg-type]
             if _l1_cache:
                 _move_then_evict(evict, watch)
         if drained:
-            invalidation.publish(_backend, _registry_id, None)
+            invalidation.publish(target, _registry_id, None)
 
     def _move_then_evict(evict: set[str], watch: set[tuple[str, str]]) -> None:
         """A whole-function invalidation's second move (see _stripes), then its L1 deletes: evict, and
@@ -3508,28 +3538,30 @@ def create_cache_wrapper(
         watched = watch.copy()
         _l1_cache.invalidate_many(evict | {key for _, key in watched})
 
-    def _invalidate_key(cache_key: str) -> InvalidationOutcome:
+    def _invalidate_key(target: BaseBackend | None, undeleted: InvalidationOutcome, cache_key: str) -> InvalidationOutcome:
         """Single-key invalidation: untrack, L2 delete, then L1. Sync; ainvalidate_cache runs it
-        via asyncio.to_thread, like _drain_all. SUCCEEDED only when the L2 delete returned normally;
-        FAILED also when the backend could not be resolved (_backend still None).
+        via asyncio.to_thread, like _drain_all. SUCCEEDED only when the L2 delete returned normally,
+        else undeleted (see _invalidation_target).
 
         Untrack BEFORE the delete: every write path calls _put_l1, which re-tracks the key, after
         its L2 set, so a concurrent write landing after the delete can never be left in L2 untracked.
         A write-behind write records the key again once it lands (_send_deferred), so the same holds.
         A delete that does not return normally, whatever it raises, re-tracks the key, so a later
-        no-args invalidate_cache() retries it.
+        no-args invalidate_cache() retries it. A target that is not the pinned backend untracks nothing:
+        the record could be a concurrent first call's, for its entry in the backend it pinned.
 
         First of all, the key's write-behind write is dropped if queued and waited out if being sent:
         the delete is then ordered behind every write made before this call.
         """
-        entry = (_l2_scope(), cache_key)
+        entry = (_scope_of(target), cache_key)
         _cancel_deferred(entry.__eq__, whole_function=False)
-        _cached_keys.discard(entry)
-        outcome = InvalidationOutcome.NO_L2 if _l1_only_mode else InvalidationOutcome.FAILED
+        if target is not None and target is _backend:
+            _cached_keys.discard(entry)
+        outcome = undeleted
         try:
-            if _backend and not _l1_only_mode:
+            if target is not None:
                 try:
-                    _backend.delete(cache_key)
+                    target.delete(cache_key)
                     outcome = InvalidationOutcome.SUCCEEDED
                 except Exception as e:
                     # ERROR: a failed delete keeps serving stale data (for interop, to OTHER SDKs too).
@@ -3546,7 +3578,9 @@ def create_cache_wrapper(
                 _l1_cache.invalidate(cache_key)
         return outcome
 
-    def _invalidate_keys(cache_keys: list[str]) -> InvalidationOutcome:
+    def _invalidate_keys(
+        target: BaseBackend | None, undeleted: InvalidationOutcome, cache_keys: list[str]
+    ) -> InvalidationOutcome:
         """_invalidate_key per key: each logs its own failure, so one never skips the next. Returns
         the first (current-format) key's outcome, for the same reason it alone gates the announcement.
 
@@ -3556,28 +3590,31 @@ def create_cache_wrapper(
         gates the announcement. A key= function's key embeds caller identifiers, so its event
         names the whole function instead.
         """
-        outcome = _invalidate_key(cache_keys[0])
+        outcome = _invalidate_key(target, undeleted, cache_keys[0])
         for twin in cache_keys[1:]:
-            _invalidate_key(twin)
-        if outcome is InvalidationOutcome.SUCCEEDED and _is_trackable():
-            invalidation.publish(_backend, _registry_id, None if custom_key_func is not None else cache_keys[0])
+            _invalidate_key(target, undeleted, twin)
+        if outcome is InvalidationOutcome.SUCCEEDED and supports_key_tracking(target):
+            invalidation.publish(target, _registry_id, None if custom_key_func is not None else cache_keys[0])
         return outcome
 
-    def _ready_to_invalidate() -> None:
-        """What every invalidation does first: settle a zero-config function, resolve a backed function's
-        lazy backend, and apply the interop guard reads and writes apply."""
-        nonlocal _backend, _l1_latency
+    def _invalidation_target() -> tuple[BaseBackend | None, InvalidationOutcome]:
+        """What an invalidation deletes from, and its outcome when no L2 delete returns normally.
 
-        if _zero_config_pending:
-            _settle_zero_config()
+        The pinned backend, else the one configured right now, resolved for this invalidation alone. It is
+        never kept, and a zero-config function is not settled: clearing a cache at startup, before the
+        application configures its backend, must not decide where its entries go. A call that pins another
+        backend meanwhile started after this invalidation did, so its entries are not this one's to delete.
 
-        # L1-ONLY MODE: Skip backend lookup entirely
-        # This fixes the sentinel problem: when backend=None is explicitly passed,
-        # we should NOT try to get a backend from the provider
-        if not _l1_only_mode and _backend is None:
+        (None, NO_L2) for an L1-only function, or one that would be if called now; (None, FAILED) when the
+        backend could not be resolved. Applies the interop guard reads and writes apply.
+        """
+        # Pending first: once it reads False, _l1_only_mode holds the settled answer (_settle_zero_config).
+        if (_zero_config_pending and _nothing_configured()) or _l1_only_mode:
+            return None, InvalidationOutcome.NO_L2
+        target = _backend
+        if target is None:
             try:
-                _backend = _resolve_lazy_backend()
-                _l1_latency = _latency_report_of(_backend)  # no handler is installed here (see _install_cache_handler)
+                target = _resolve_lazy_backend()
             except Exception as e:
                 # If backend creation fails, can't invalidate L2
                 _logger.debug("Failed to get backend for invalidation: %s", redact_error_for_log(e))
@@ -3585,7 +3622,8 @@ def create_cache_wrapper(
         # Same interop guard as reads and writes: a key-prefixing backend would delete
         # {prefix}{key} and leave the bare entry other SDKs read in place.
         if interop is not None:
-            ensure_interop_backend_compatible(_backend)
+            ensure_interop_backend_compatible(target)
+        return target, InvalidationOutcome.FAILED
 
     def invalidate_cache(*args: Any, **kwargs: Any) -> InvalidationOutcome | None:
         """Delete the entry for these arguments from L1 and L2; with no arguments on a function that
@@ -3593,7 +3631,7 @@ def create_cache_wrapper(
 
         Returns the call's InvalidationOutcome for one entry, and None for every entry.
         """
-        _ready_to_invalidate()
+        target, undeleted = _invalidation_target()
 
         # Fix #59: When called with no args on a parameterized function,
         # invalidate ALL cached entries for this function.
@@ -3602,23 +3640,23 @@ def create_cache_wrapper(
         # a read that starts after this returns must not join a miss that started before it, and a
         # call made during the deletes may have memoised its arguments again.
         if not args and not kwargs and _func_has_params:
-            return _delete_then_forget(None)
+            return _delete_then_forget(target, undeleted, None)
 
         # Single-key invalidation (specific args provided, or zero-param function).
         # Same derivation as the write path, plus the pre-0.20.0 twin.
         cache_keys = _resolve_invalidation_keys(args, kwargs)
-        return _delete_then_forget(cache_keys)
+        return _delete_then_forget(target, undeleted, cache_keys)
 
     async def ainvalidate_cache(*args: Any, **kwargs: Any) -> InvalidationOutcome | None:
         """Async invalidate_cache: the same deletes, run off the event loop, and the same return value."""
-        _ready_to_invalidate()
+        target, undeleted = _invalidation_target()
 
         # Fix #59: When called with no args on a parameterized function,
         # invalidate ALL cached entries for this function.
         if not args and not kwargs and _func_has_params:
             # Off the event loop: every L2 call in here is a sync Redis/backend round-trip. The worker
             # forgets the calls in flight after its deletes even if this caller is cancelled while it runs.
-            return await asyncio.to_thread(_delete_then_forget, None)
+            return await asyncio.to_thread(_delete_then_forget, target, undeleted, None)
 
         # Single-key invalidation (specific args provided, or zero-param function).
         # Same derivation as the write path, plus the pre-0.20.0 twin. The
@@ -3626,7 +3664,7 @@ def create_cache_wrapper(
         # async client per provider, whose pool stays bound to the first event loop that used it
         # (asyncio.run per job).
         cache_keys = _resolve_invalidation_keys(args, kwargs)
-        return await asyncio.to_thread(_delete_then_forget, cache_keys)
+        return await asyncio.to_thread(_delete_then_forget, target, undeleted, cache_keys)
 
     def check_health() -> dict[str, Any]:
         """Check health status of this cached function's infrastructure."""
@@ -3680,12 +3718,10 @@ def create_cache_wrapper(
         parameters the calling context's key and its pre-0.20.0 twin, in L2 too.
         """
         _stats.clear()
-        if _zero_config_pending:
-            _settle_zero_config()
         # In L1-only mode, invalidation is synchronous (no backend I/O needed), so cache_clear() works
-        # for both sync and async functions.
-        if _l1_only_mode:
-            _delete_then_forget(None)
+        # for both sync and async functions. So it does while nothing is configured (_invalidation_target).
+        if (_zero_config_pending and _nothing_configured()) or _l1_only_mode:
+            _delete_then_forget(None, InvalidationOutcome.NO_L2, None)
             return
         if inspect.iscoroutinefunction(func):
             raise TypeError(

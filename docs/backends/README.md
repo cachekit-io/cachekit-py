@@ -229,6 +229,39 @@ without `backend=` pins the default when it is first seen — at decoration if
 already set, otherwise at first call — so the usual layout (business modules
 imported at the top of the file, `set_default_backend()` in `main()`) works.
 Later `set_default_backend()` calls do not re-point already-pinned functions.
+When first calls and `set_default_backend()` run at the same time on several threads,
+one backend is pinned and every later call uses it.
+
+**An invalidation does not pin.** `invalidate_cache()`, `ainvalidate_cache()` or `cache_clear()`
+before the first call deletes from whatever backend is configured at that moment, for that one
+call; the function still uses the backend configured at its first call. So clearing a cache at
+startup, before `set_default_backend()`, is safe, but it clears the backend the environment
+names, not the one you set afterwards. Up to 0.26.0 it pinned the backend, or L1-only when
+nothing was configured, and the later default was ignored:
+
+```python
+import tempfile
+from pathlib import Path
+
+from cachekit import cache
+from cachekit.backends.file import FileBackend, FileBackendConfig
+from cachekit.config.decorator import set_default_backend
+
+@cache(ttl=300)
+def report(x: int) -> int:
+    return x * 2
+
+report.invalidate_cache()  # before any configuration
+
+cache_dir = tempfile.mkdtemp()
+set_default_backend(FileBackend(FileBackendConfig(cache_dir=cache_dir)))
+
+report(2)
+assert any(Path(cache_dir).iterdir())  # the entry went to the backend set after it
+
+set_default_backend(None)  # clear the default
+```
+
 Exception: an explicit `stale_ttl` validates SWR capability at decoration, so set a
 `CachekitIOBackend` default *before* importing modules that use it. `@cache.io` is not affected:
 it builds its own `CachekitIOBackend` and never consults `set_default_backend()`.
@@ -394,9 +427,9 @@ assert (info.misses, info.l1_hits) == (1, 19)  # ran once, then served from L1
 That cache is per process: nothing is shared with other processes, and an
 `invalidate_cache()` in one process does not reach another. Values are held by reference,
 so mutating a returned object mutates the cached one. With `l1_enabled=False` nothing is
-cached at all. The choice is made at the function's first call, or at its first
-`invalidate_cache()`, `ainvalidate_cache()` or `cache_clear()` if one comes earlier, and
-kept: set a backend (any tier above) before any of them.
+cached at all. The choice is made at the function's first call and kept: set a backend (any
+tier above) before it. An earlier `invalidate_cache()`, `ainvalidate_cache()` or
+`cache_clear()` does not make it.
 
 This tier does not apply to `@cache.secure`, `encryption=True` or `interop=`. L1-only
 holds raw Python objects, which cannot be ciphertext or the shared interop format, so
@@ -414,7 +447,7 @@ first call (and runs uncached if nothing listens there): give it `backend=RedisB
 
 1. Explicit `backend` parameter in `@cache(backend=...)`, then a backend inside `config=`
 2. Module-level default via `set_default_backend()` (checked at decoration, and
-   again at first call if still unset)
+   again at first call if still unset; an invalidation before that call pins nothing)
 3. A backend provider of your own registered with the DI container, else environment
    auto-detection per the table above
 4. Nothing configured: L1-only for a plaintext, non-interop decorator; secure, `encryption=True` and

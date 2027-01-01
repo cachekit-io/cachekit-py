@@ -302,9 +302,9 @@ class TestWhatIsTimed:
         assert all("X-CacheKit-L1-Hits" in r.headers for r in inner)  # they ran under the call's context
         assert backend.l1_latency_report is not None and backend.l1_latency_report.take() is None
 
-    def test_api79_a_backend_first_resolved_by_invalidation_still_times_hits(self, store: _Store, timed: _Clock) -> None:
-        """invalidate_cache can resolve a lazy backend before any call does; an L1 entry another wrapper of the same
-        function wrote is then a hit before this wrapper ever installs a handler."""
+    def test_api79_a_lazily_resolved_backend_times_hits_after_its_first_call(self, store: _Store, timed: _Clock) -> None:
+        """The first call resolves the backend and its report, though an invalidation used the backend earlier;
+        every later hit is timed, here on an L1 entry another wrapper of the same function wrote."""
         from cachekit.config.decorator import set_default_backend
 
         backend, pool = _backend(store)
@@ -318,8 +318,10 @@ class TestWhatIsTimed:
         lazy = cache(ttl=60, namespace=ns)(f)  # no default backend yet: resolved at first use
         set_default_backend(backend)
         try:
-            lazy.invalidate_cache(2)  # resolves the default backend, installs no handler
-            assert lazy(1) == 1  # an L1 hit on the entry explicit wrote
+            lazy.invalidate_cache(2)  # uses the default backend, keeps nothing
+            assert lazy(1) == 1  # resolves it: past the L1 lookup, so not a timed hit
+            assert backend.l1_latency_report is not None and backend.l1_latency_report.take() is None
+            assert lazy(1) == 1
         finally:
             set_default_backend(None)
         assert backend.l1_latency_report is not None
