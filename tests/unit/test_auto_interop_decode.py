@@ -109,14 +109,14 @@ def _shown(value: Any) -> str:
 def outcome(decode: Callable[[bytes], Any], data: bytes, *, message: bool = False) -> tuple[Any, ...]:
     """What ``decode`` returned, as a repr (``_canonical``), or the class it raised and its cause's. A bound's message
     is kept: it names the bound. ``message`` keeps every message: interop's InteropDecodeError quotes the error it
-    wraps."""
+    wraps. Not below msgpack 1.2.2, which words its timestamp errors differently from the Rust decoder."""
     try:
         return ("value", _shown(decode(data)))
     except msgpack.ExtraData as e:
         return ("extra", _shown(e.unpacked), e.extra)
     except Exception as e:  # noqa: BLE001 - the outcome under comparison
         text = str(e)
-        kept = text if message or text.startswith(GUARD_ERROR_PREFIX) else None
+        kept = text if (message and msgpack.version >= (1, 2, 2)) or text.startswith(GUARD_ERROR_PREFIX) else None
         return ("raised", type(e), kept, type(e.__cause__))
 
 
