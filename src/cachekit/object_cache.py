@@ -32,13 +32,13 @@ _JITTER_LOW, _JITTER_HIGH = 0.9, 1.1
 # so this bounds what compaction adds to one lock hold, about 15µs at 100k entries, whatever the cache's size.
 _COMPACT_BATCH = 16
 
-# How much a store or refresh does per lock hold to make room (ObjectCache._evict): the due deadlines it pops,
-# each of which may remove an entry, and the recency records it drops or re-files before it reaches the entry
-# to evict. Past either it gives up the lock and goes on in another hold. At 100k entries a full batch of
-# either takes about 0.75 ms. Each hold after the first costs a time.sleep(0), about 60 us on Linux, so
-# 128-record batches would nearly double the time of a store that looks at every record.
+# Due deadlines a store pops at a time. Once one such batch has made room, later stores remove the rest.
 _EXPIRE_BATCH = 128
-_REFILE_BATCH = 1024
+# Records a store or refresh looks at per lock hold to make room (ObjectCache._evict): due deadlines popped, and
+# recency records dropped or re-filed. Past that it gives up the lock and the GIL and goes on in another hold.
+# A smaller batch frees the lock sooner but yields more often, and while another thread is busy each yield costs
+# a GIL switch interval (5 ms): at 1,024 a store that looks at every record took 2 to 4 times as long.
+_ROOM_BATCH = 8192
 
 # Invalidation epoch stripes, here and in the decorator's backed mode: a power of two. An invalidation of
 # one key also drops the overlapping fills of the other keys in its stripe, about one in this many.
@@ -375,7 +375,7 @@ class _ObjectCacheState:
 
         began is the clock when the caller set out to make room. Lock-free hits can move entries while it
         does, so a record filed or re-filed at began or later is not re-filed again: every entry was then
-        used since, hits that race an eviction have no order to keep, and the eviction ends.
+        used since, uses that race an eviction have no order to keep, and the eviction ends.
         """
         if self.memo is None:
             self.remove(next(iter(self.store)))
@@ -445,10 +445,10 @@ class ObjectCache:
     entries. Once those outnumber the live ones, a compaction drops them, a
     few records per put until it is done. Making room works in batches too: a put
     that finds more records to look at than one batch gives up the lock between
-    them, so no put holds the lock for a pass over the cache. The put itself still
-    takes that long in a cache with a memo when every entry was read since its
-    record was filed: a read only stamps its entry, so exact LRU then needs each
-    one's latest use.
+    them, so no hold grows with the number of stale records. The put itself still
+    pays for every stale record ahead of the entry it evicts: in a cache with a
+    memo, one per entry read since its record was filed, as a read only stamps
+    its entry; in any cache, one per replaced or removed entry's passed deadline.
 
     Bounds (at least one required):
     - max_entries: entry-count bound (default 256, pass None to disable)
@@ -800,6 +800,7 @@ class ObjectCache:
         # The refresh has landed: until the bound is restored the cache is over it by at most this value.
         while began is not None:
             time.sleep(0)  # gives up the GIL, so a thread waiting for the lock takes it first
+            s = self._state  # afresh: a fork between two holds may have replaced it, its lock held for good
             with s.lock:
                 began = self._evict(s, 0, False, began)
         return True
@@ -856,7 +857,7 @@ class ObjectCache:
         When a bound is exceeded:
         1. Expired entries are removed first, wherever they sit in LRU order.
            The expiry heap finds them, so no entry is scanned to look for them.
-           One store removes a batch of them at most, and later stores the rest.
+           A store removes them a batch at a time until it has room, and later stores the rest.
         2. If still over, the least recently used fresh entries are evicted.
 
         A value whose estimated size exceeds the entire byte budget is never
@@ -883,8 +884,8 @@ class ObjectCache:
             raise ValueError(f"ttl must be a finite number >= 1, got {ttl!r}")
 
         size = _estimate_object_size(value) if self._max_size_bytes is not None else 0
-        s = self._state
         if self._max_size_bytes is not None and size > self._max_size_bytes:
+            s = self._state
             with s.lock:
                 if epoch is None or not self._epochs.moved_since(key, epoch):  # else the entry is newer than the value
                     s.remove(key)
@@ -1049,12 +1050,12 @@ class ObjectCache:
 
         Must be called with s.lock held. Returns None once both bounds accommodate the write. Otherwise
         the caller releases the lock and calls again with what this returned, the clock when the first
-        call began: one call pops at most _EXPIRE_BATCH due deadlines and drops or re-files at most
-        _REFILE_BATCH recency records.
+        call began: one call looks at no more than about _ROOM_BATCH records on the way to what it removes.
 
         Strategy:
-        1. If any bound is exceeded, remove a batch of expired entries first, popping them off the
-           expiry heap: one comparison when none has expired, never a scan of the store.
+        1. If any bound is exceeded, remove expired entries first, a batch at a time until there is
+           room, popping them off the expiry heap: one comparison when none has expired, never a scan
+           of the store.
         2. While still over a bound, evict the least recently used fresh entry (evict_lru), but only
            once no expired entry is left.
 
@@ -1077,7 +1078,13 @@ class ObjectCache:
         now: float = _monotonic()
         if began is None:
             began = now
-        batch = _REFILE_BATCH if s.remove_expired(now) else 0
+        batch = _ROOM_BATCH
+        while not s.remove_expired(now):
+            if not over_bounds():
+                return None  # later stores remove the rest
+            batch -= _EXPIRE_BATCH
+            if batch <= 0:
+                return began
 
         # Still over a bound — evict the least-recently-used fresh entries
         while s.store and over_bounds():

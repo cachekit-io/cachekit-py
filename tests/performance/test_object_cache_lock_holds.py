@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from cachekit._rust_serializer import HitCounter, HitMemo
-from cachekit.object_cache import _REFILE_BATCH, ObjectCache, _ObjectCacheState
+from cachekit.object_cache import _ROOM_BATCH, ObjectCache, _ObjectCacheState
 
 from .stats_utils import report
 
@@ -228,7 +228,7 @@ def test_object_cache_full_store_lock_holds(record_property, entries_are: str) -
     record_property("next_store_p50_ns", statistics.median(total for total, _ in rest))
 
     if entries_are == "read":
-        assert len(first_holds) >= ENTRIES // _REFILE_BATCH  # each entry was looked at, a batch per hold
+        assert len(first_holds) >= ENTRIES // _ROOM_BATCH  # each entry was looked at, a batch per hold
         assert oc.size == ENTRIES
         assert oc.peek("full:199")[0] is False and oc.peek("full:200")[0] is True  # the 200 oldest went
     else:

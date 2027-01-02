@@ -103,7 +103,7 @@ The raw L1 byte-cache lookup, without the decorator, takes 354–362ns. An L1-on
 
 ### L1-Only Miss at a Full Budget
 
-An L1-only miss stores its result in the object cache. Once the function's byte budget (`l1_max_size_mb`, 100MB by default) is full, each store first removes entries that have expired, at most 128 of them per lock hold, then evicts least-recently-used ones until the new value fits. It evicts a live entry only once no expired one is left. Expired entries go first wherever they sit in LRU order, so an entry read just before it expired never pushes out a live one. A min-heap of deadlines finds them: when nothing has expired, the store looks at the earliest deadline and evicts, without scanning the cache for expired entries. Before the heap, every such store scanned every entry while holding the lock the function's misses and its hits under the lock wait on, so with `ttl=None` (stored for a year, so nothing expires) each one cost time in proportion to the number of entries cached.
+An L1-only miss stores its result in the object cache. Once the function's byte budget (`l1_max_size_mb`, 100MB by default) is full, each store first removes entries that have expired, 128 at a time until it has room, then evicts least-recently-used ones until the new value fits. It evicts a live entry only once no expired one is left. Expired entries go first wherever they sit in LRU order, so an entry read just before it expired never pushes out a live one. A min-heap of deadlines finds them: when nothing has expired, the store looks at the earliest deadline and evicts, without scanning the cache for expired entries. Before the heap, every such store scanned every entry while holding the lock the function's misses and its hits under the lock wait on, so with `ttl=None` (stored for a year, so nothing expires) each one cost time in proportion to the number of entries cached.
 
 The least recently used entry is found without a scan too. A lock-free hit records the time of its use on the entry but cannot reorder the cache, so the cache of an L1-only function with a memo (see [Decorator + L1 Hit](#decorator--l1-hit-hot-path)) keeps one LRU record per entry: each store files its entry's record in clock order, and an eviction that reaches an entry used since its record was filed re-files the record at that use, in a min-heap, and moves on. Evicting an entry unused since its store costs O(1), and each re-filed record O(log n). `@cache.local()` keeps such records too, on a function without `key=`, whose hits are lock-free the same way. A cache whose hits all take the lock, as a `@cache.local(key=...)` function's do, keeps its LRU order in the cache itself, as before.
 
@@ -113,15 +113,27 @@ The heap is memory the budget does not count: about 64 bytes per entry on CPytho
 
 Once the stale records of either kind outnumber the entries, the store that finds it starts a compaction: it sets the old lists aside and starts empty ones, and it and each store after it move 16 of the set-aside records back, dropping the stale ones, until none is left. An eviction or expiry meanwhile looks in both. So no compaction holds the lock the function's misses, and its hits under the lock, wait on for a pass over the cache, and no list of stale records is freed in one go. The stores used to rebuild the heap from the cache in one pass, and with a memo sort every LRU record back into clock order, under the lock: at 100,000 entries that held it for 65–70 ms without a memo and 142–149 ms with one, and up to 300 ms on a busier host (CPython 3.15 on Linux, `test_object_cache_store_lock_holds`: thread CPU time, cyclic GC off). With the compaction, the same test times the stores that ran a compaction step separately: the longest took 0.18–0.51 ms, and their median 20–22µs, against 4–6µs for a store that ran none (Python-level call counting adds the same overhead to both). The longest hold left in that churn is the cache's own dict resizing as entries come and go, which CPython does in one go: 12–17 ms in the same runs, about as long as the same churn takes on a bare `OrderedDict` (11–19 ms). The backed L1 cache has the same dict (see [Backed L1 Expiry Sweep](#backed-l1-expiry-sweep)).
 
-Making room works in batches too. A store into a full cache pops at most 128 due deadlines per lock hold, and re-files or drops at most 1,024 LRU records. If it has no room by then, it gives up the lock and the GIL and goes on in another hold, so other threads' misses and hits run in between. At 100,000 entries on CPython 3.14 (`test_object_cache_full_store_lock_holds`: thread CPU time, cyclic GC off), the first store into a full cache takes:
+Making room works in batches too. A store into a full cache looks at about 8,192 records per lock hold at most: expired deadlines it pops, and LRU records it re-files or drops. If it has no room by then, it gives up the lock and the GIL and goes on in another hold, so other threads' misses and hits run in between. Expired entries go 128 at a time until the new value fits, and later stores remove the rest. At 100,000 entries on CPython 3.14 (`test_object_cache_full_store_lock_holds`: thread CPU time, cyclic GC off), the first store into a full cache takes:
 
 | Entries, since their store | Longest lock hold | The same in a single hold, as before | The whole store |
 |---|---|---|---|
-| unread | 0.07–0.08 ms | 0.07 ms | 0.09–0.10 ms |
-| each read | 0.9–1.4 ms | 69–73 ms | 68–71 ms, in 98 holds |
-| all expired | 0.71–0.74 ms | 150–166 ms | 0.73–0.76 ms |
+| unread | 0.06 ms | 0.07–0.09 ms | 0.08 ms |
+| each read | 5.8–7.6 ms | 65–66 ms | 64–77 ms, in 13 holds |
+| all expired | 0.74–0.80 ms | 157–158 ms | 0.76–0.82 ms |
 
-**One cost remains: a store that finds every entry read still takes time in proportion to the cache**, about 0.7µs per entry, and its caller waits that long. In async code the caller is the event loop, so at 100,000 entries the loop stalls for about 70 ms. A read only stamps its entry, so the store must look at every record to find the least recently used entry. This applies only to a cache that keeps LRU records, one whose hits are lock-free. It happens again whenever most entries were read since the last such store; otherwise the next stores start from the records this one filed, at about 0.01 ms each. A smaller budget, so fewer entries, bounds it. One value large enough to displace thousands of live entries also still evicts them in one hold.
+**The store itself still pays for every stale record ahead of the entry it evicts, and its caller waits that long.** In async code the caller is the event loop. Two kinds of stale record can pile up:
+
+- **Entries read since their LRU record was filed**, about 0.7µs each, in a cache that keeps LRU records (one whose hits are lock-free). A read only stamps its entry, so the store must look at each of these records to find the least recently used entry. Re-reading only the oldest part of the cache is enough to make the next store pay for that part. When nothing ahead of the victim was read, a store takes about 0.01 ms.
+- **Old deadlines of refreshed, replaced or removed entries**, about 1.4µs each, in any cache, once those deadlines have passed.
+
+Thread CPU time leaves out the wait for the GIL, which grows when another thread is busy, as each time the store gives up the GIL it may wait a switch interval (5 ms) to get it back. Wall time of that one store at 100,000 entries, median of five, CPython 3.14:
+
+| Stale records | Alone | Beside one CPU-busy thread | The same in a single hold, as before | Longest wait of another thread's miss | The same in a single hold, as before |
+|---|---|---|---|---|---|
+| every entry read | 79 ms | 211 ms | 179 ms | 22 ms | 149 ms |
+| every entry refreshed, old deadlines passed | 142 ms | 360 ms | 313 ms | 33 ms | 281 ms |
+
+Smaller batches would free the lock sooner but yield more often, and the store would take several times as long beside a busy thread. Fewer entries bound the cost: at 3,000 entries the store takes 2 to 3 ms. One value large enough to displace thousands of live entries also still evicts them in one hold.
 
 ### Backed L1 Expiry Sweep
 

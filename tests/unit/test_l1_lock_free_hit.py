@@ -808,8 +808,9 @@ class TestMakingRoomInBatches:
 
     @pytest.fixture(autouse=True)
     def _batches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
         monkeypatch.setattr(object_cache, "_EXPIRE_BATCH", self.BATCH)
-        monkeypatch.setattr(object_cache, "_REFILE_BATCH", self.BATCH)
+        monkeypatch.setattr(object_cache, "_ROOM_BATCH", self.BATCH)
 
     @pytest.fixture
     def clock(self) -> Iterator[Callable[[float], None]]:
@@ -822,10 +823,6 @@ class TestMakingRoomInBatches:
 
         yield skip
         shared_clock.fake = None
-
-    @pytest.fixture(autouse=True)
-    def _patch(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._monkeypatch = monkeypatch
 
     def _lock(self, oc: ObjectCache, lock: _HoldLock) -> None:
         """Give oc this lock until the test ends: the at-fork hook visits every live cache, and needs a real one."""
@@ -847,7 +844,7 @@ class TestMakingRoomInBatches:
     def test_the_true_oldest_goes_when_more_entries_were_read_than_a_batch_holds(
         self, monkeypatch: pytest.MonkeyPatch, clock: Callable[[float], None], batch: int
     ) -> None:
-        monkeypatch.setattr(object_cache, "_REFILE_BATCH", batch)
+        monkeypatch.setattr(object_cache, "_ROOM_BATCH", batch)
         oc, memo = _memo_cache(max_entries=self.N)
         reference: OrderedDict[str, None] = OrderedDict()
         for i in range(self.N):
@@ -952,6 +949,49 @@ class TestMakingRoomInBatches:
         assert lock.holds > 2  # the store's first hold, the invalidation's, and the store's next
         assert oc.peek("new") == (False, None)
         _assert_records_consistent(oc)
+
+    def test_a_put_of_the_same_key_between_two_holds_is_replaced(self, clock: Callable[[float], None]) -> None:
+        """Its bytes go with it: a store that replaced the key on its first hold only would charge them for good."""
+        size = _sized(_Sized(1000))
+        oc, memo = _memo_cache(max_entries=None, max_size_bytes=self.N * size)
+        for i in range(self.N):
+            _put(oc, str(i), _Sized(1000))
+        for i in range(self.N):
+            assert _hit(memo, str(i)) is not _MISS
+
+        def put_same_key() -> None:
+            lock.on_release = lambda: None
+            oc.delete("key:5")  # room for it
+            _put(oc, "new", _Sized(900))
+
+        lock = _HoldLock(put_same_key)
+        self._lock(oc, lock)
+        _put(oc, "new", last := _Sized(1000))
+        assert lock.holds > 3  # the store's first hold, the delete's, the other put's, and the store's next
+        assert oc.peek("key:new") == (True, last)
+        assert oc.size_bytes == sum(entry.size_bytes for entry in oc._state.store.values())
+        _assert_records_consistent(oc)
+
+    def test_a_fork_between_two_holds_of_a_refresh_leaves_it_on_the_new_state(self, clock: Callable[[float], None]) -> None:
+        """A fork in the gap, from a signal handler, retires the state if another thread held its lock, and that lock
+        is never released in the child: the refresh must not wait for it."""
+        size = _sized(_Sized(1000))
+        oc, memo = _memo_cache(max_entries=None, max_size_bytes=self.N * size)
+        for i in range(self.N):
+            _put(oc, str(i), _Sized(1000))
+        version = oc.get_with_swr("key:0", 3600)[3]
+        for i in range(self.N):
+            assert _hit(memo, str(i)) is not _MISS
+        retired = oc._state
+
+        def retire() -> None:
+            lock.on_release = lambda: pytest.fail("the refresh took the retired state's lock again")
+            self._monkeypatch.setattr(oc, "_state", object_cache._ObjectCacheState(memo))
+
+        lock = _HoldLock(retire)
+        self._lock(oc, lock)
+        assert oc.complete_refresh("key:0", version, _Sized(1500), 3600)
+        assert oc._state is not retired and lock.holds == 1
 
     def test_hits_that_race_an_eviction_do_not_keep_it_going(self, clock: Callable[[float], None]) -> None:
         """Every entry is read again after each hold; the store still ends, within two looks per entry."""
