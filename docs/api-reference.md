@@ -662,7 +662,7 @@ The library includes intelligent error classification to distinguish between tra
 
 ### Error Categories
 
-The tenant-scoped Redis backend (env auto-detection, `RedisBackendProvider`) wraps each redis-py exception in a `BackendError` whose `error_type` is a `BackendErrorType`; a `RedisBackend` you construct yourself reports every failure as `UNKNOWN`. The checks run in this order, and the first one an exception matches sets its category. A class can therefore land in a different category from its parent: `AuthenticationError` subclasses `ConnectionError`, and `NoPermissionError`, `ReadOnlyError`, `ClusterDownError` and `TryAgainError` subclass `ResponseError`.
+Both Redis backends, the tenant-scoped one (env auto-detection, `RedisBackendProvider`) and a `RedisBackend` you construct yourself, wrap each redis-py exception in a `BackendError` whose `error_type` is a `BackendErrorType`. The checks run in this order, and the first one an exception matches sets its category. A class can therefore land in a different category from its parent: `AuthenticationError` subclasses `ConnectionError`, and `NoPermissionError`, `ReadOnlyError`, `ClusterDownError` and `TryAgainError` subclass `ResponseError`.
 
 1. **`AUTHENTICATION`**:
    - `redis.exceptions.AuthenticationError`, `redis.exceptions.NoPermissionError` - Wrong credentials or missing ACL permission
@@ -671,7 +671,7 @@ The tenant-scoped Redis backend (env auto-detection, `RedisBackendProvider`) wra
    - `redis.exceptions.TimeoutError` - Operation exceeded its time limit
 
 3. **`TRANSIENT`**:
-   - `redis.exceptions.ConnectionError` - Network issues; includes `redis.exceptions.MaxConnectionsError` (connection pool exhausted)
+   - `redis.exceptions.ConnectionError` - Network issues; an exhausted connection pool is raised as a `LocalCapacityError` (`cachekit.backends.errors`), a `BackendError` subclass
    - `redis.exceptions.BusyLoadingError` - Redis is still loading its dataset into memory
    - `redis.exceptions.ReadOnlyError` - A read-only replica rejected a write, during failover or because writes are routed to a replica
    - `redis.exceptions.ClusterDownError`, `redis.exceptions.TryAgainError` - Cluster failover or resharding
@@ -679,8 +679,11 @@ The tenant-scoped Redis backend (env auto-detection, `RedisBackendProvider`) wra
 4. **`PERMANENT`**:
    - `redis.exceptions.ResponseError`, `redis.exceptions.DataError`, `redis.exceptions.InvalidResponse` - Client input or configuration, command, or protocol errors
    - `redis.exceptions.LockError` - Lock acquisition failures
+   - `UnicodeError` - A key that cannot be encoded, such as one holding a lone surrogate
 
 5. **`UNKNOWN`**: any other exception
+
+Under `@cache`, a read or write that fails as `TRANSIENT`, `TIMEOUT` or `UNKNOWN` counts toward the [circuit breaker](features/circuit-breaker.md). `AUTHENTICATION`, `PERMANENT` and `LocalCapacityError` do not.
 
 For a redis-py failure, either backend keeps only the exception's class, never the exception: the `BackendError`'s `original_exception`, which is also its `__cause__`, is a `RedisClientError` (`cachekit.backends.redis.error_handler`) whose `exc_type` is that class. The exception is dropped because its traceback holds the Redis password (see [SECURITY.md](../SECURITY.md#cache-key-redaction-in-logs-cwe-532)). Two causes are kept whole instead: an exception your own code raises inside `acquire_lock` or `with_timeout`, and a `BackendError` cachekit raises itself, such as for a reply of the wrong type. So check the cause's type before reading `exc_type`:
 

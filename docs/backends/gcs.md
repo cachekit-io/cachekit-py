@@ -135,7 +135,7 @@ The backend retries no request. The one exception is in the credentials layer: a
 | Timeout; HTTP 408 | `TIMEOUT` |
 | Any other HTTP error, such as a `set` to a bucket that does not exist | `PERMANENT` |
 
-A 404 on a read or a delete is not an error: `get` returns `None`, `exists` and `delete` return `False`. GCS answers 404 for an absent bucket too, so a wrong bucket name reads as an empty cache; `set` raises, and `health_check()` reports it. Under `@cache`, a failed read is a miss and the function runs, and a failed write skips the backend only.
+A 404 on a read or a delete is not an error: `get` returns `None`, `exists` and `delete` return `False`. GCS answers 404 for an absent bucket too, so a wrong bucket name reads as an empty cache; `set` raises, and `health_check()` reports it. Under `@cache`, after a failed read the function runs and nothing is written to the backend, and a failed write skips the backend only. Either way the result goes to L1.
 
 ## When to Use
 

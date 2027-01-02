@@ -334,11 +334,10 @@ class TestCircuitBreakerIntegration:
         assert call_count == 4
 
     def test_error_classification(self, caplog):
-        """Reads and writes against an unreachable Redis are misses, not breaker failures.
+        """Failed reads against an unreachable Redis open the breaker, which then leaves it alone.
 
-        Documented in docs/error-codes.md (Circuit breaker open): backend read and write failures
-        do not count. The function runs and returns its value on every call, and the breaker stays
-        CLOSED well past failure_threshold.
+        Documented in docs/error-codes.md (Circuit breaker open). The function runs and returns its
+        value on every call, before and after the breaker opens.
         """
         with socket.socket() as probe:  # a port nothing listens on once the probe closes
             probe.bind(("127.0.0.1", 0))
@@ -364,11 +363,11 @@ class TestCircuitBreakerIntegration:
             down.close()
 
         assert calls == [0, 1, 2, 3, 4]
-        # Every read reached the backend and failed, so there were failures to count, and none was counted
+        # Two reads reached Redis and failed, then none did
         failed_reads = [r for r in caplog.records if r.getMessage().startswith("Backend error getting key")]
-        assert len(failed_reads) == 5
+        assert len(failed_reads) == 2
         breaker = test_function.get_health_status()["circuit_breaker"]
-        assert (breaker["state"], breaker["failure_count"]) == ("closed", 0)
+        assert (breaker["state"], breaker["failure_count"]) == ("open", 2)
 
 
 class TestCircuitBreakerStateLogging:

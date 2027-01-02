@@ -142,7 +142,7 @@ def _reported(backend: CachekitIOBackend) -> list[tuple[float, float]]:
 
 def _write(handler: Any, ttl: int | None = 60) -> tuple[bool, bool, float | None]:
     """One decorator L2 write through ``handler``: (stored, tracked, l1_until)."""
-    return _set_l2(handler, "k", b"v", ttl, None, None, lambda *_: None)
+    return _set_l2(handler, "k", b"v", ttl, None, None, lambda *_: None)[:3]
 
 
 class TestBackendReportsPutFreshFor:

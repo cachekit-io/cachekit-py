@@ -50,7 +50,7 @@ report = await get_report("2025-01-15")
 
 ## In-Process Single-Flight (Before the Lock)
 
-Concurrent misses on one key inside one process share one call, except that async callers share it only on the event loop running the key's call (see Event loops below). The first caller to miss starts it, and every caller that misses the same key while it runs waits for its outcome instead of starting its own. In backed mode the shared call is the whole trip after the L1 miss: the L2 read, the lock (async functions only, see [Async-only](#async-only-sync-functions-are-never-lock-protected)), the function and the write. The exception is [write-behind](write-behind.md): on a sync miss, or an async miss that falls through to the unlocked path, it can hand the write to the writer, so the trip ends before L2 holds the value and another process that misses meanwhile recomputes. The lock path's write stays synchronous. A herd of sync threads in one process, or of async tasks on the loop running the call, costs one trip, so the lock only has to dedup the trips that are left. It is always on and costs no round trip. The exception is a trip that leaves no serialized value to share. On either path that is a value the serializer rejects. On the async path it is also a lock release that failed after the locked work finished. On the sync path it is also a hit read through the mmap fast path, or a value streamed to the backend. In those cases each joined caller takes its own trip once the first one ends. That herd costs one trip per caller, as it did before, but a joined caller waits for the first trip before it starts its own. A backend that is down does not count: its failed read is a miss and its failed write still leaves the serialized value, so the herd shares that trip.
+Concurrent misses on one key inside one process share one call, except that async callers share it only on the event loop running the key's call (see Event loops below). The first caller to miss starts it, and every caller that misses the same key while it runs waits for its outcome instead of starting its own. In backed mode the shared call is the whole trip after the L1 miss: the L2 read, the lock (async functions only, see [Async-only](#async-only-sync-functions-are-never-lock-protected)), the function and the write. The exception is [write-behind](write-behind.md): on a sync miss, or an async miss that falls through to the unlocked path, it can hand the write to the writer, so the trip ends before L2 holds the value and another process that misses meanwhile recomputes. The lock path's write stays synchronous. A herd of sync threads in one process, or of async tasks on the loop running the call, costs one trip, so the lock only has to dedup the trips that are left. It is always on and costs no round trip. The exception is a trip that leaves no serialized value to share. On either path that is a value the serializer rejects. On the async path it is also a lock release that failed after the locked work finished. On the sync path it is also a hit read through the mmap fast path, or a value streamed to the backend. In those cases each joined caller takes its own trip once the first one ends. That herd costs one trip per caller, as it did before, but a joined caller waits for the first trip before it starts its own. A backend that is down does not count: a trip whose read or write fails, or that an open circuit breaker keeps from the backend, still leaves the serialized value, so the herd shares it.
 
 | Mode | Sync | Async | A caller that joins gets |
 |------|------|-------|--------------------------|
@@ -226,8 +226,8 @@ the read and the write, and takes no lock at all. With the lock on, two steps ar
 trimmed:
 
 - **No re-read when nobody else held the lock.** The post-lock re-read only
-  runs when the lock was granted after a wait, or when the first read failed
-  (the entry may still be live, and the re-read is its retry). When the first
+  runs when the lock was granted after a wait, or when the first read found an
+  entry it could not decode. When the first
   lock request wins after a clean miss, this caller never waited behind another
   holder, so the re-read would almost always miss again and be billed as a miss.
   A fill that completes between the read and the lock request is not seen: the
@@ -241,8 +241,8 @@ trimmed:
   on the event loop's thread instead, one blocking round trip, so the lock is
   still released.
 
-A contended grant, or a lock taken after a failed first read, still re-reads before
-computing. `acquire_lock` itself, called directly, is unchanged on both backends:
+A contended grant still re-reads before computing. A failed first read takes no lock at
+all: the call makes no further backend request, runs the function and fills L1. `acquire_lock` itself, called directly, is unchanged on both backends:
 its release completes before the `async with` exits.
 
 ### TTL Shorter Than Compute Time
@@ -406,8 +406,8 @@ The decorator wrapper calls it with `timeout=30.0` (lock self-expiry) and
 ```python
 @cache(ttl=300)  # Both enabled
 async def operation(x):
-    # L2 backend down: lock acquisition fails too (the lock lives in L2),
-    # so callers on the event loop running the key's call share it without the
+    # L2 backend down: the failed read ends the call's backend requests, so the
+    # lock is never asked for, and callers on the event loop running the key's call share it without the
     # lock, a caller on another thread's loop runs its own (see In-Process
     # Single-Flight above), and the function keeps serving. Locking resumes
     # when the backend recovers.

@@ -33,7 +33,7 @@ from redis.exceptions import LockNotOwnedError
 
 from cachekit.backends._uninterrupted import _await_uninterrupted, _ClearedOnInterrupt
 from cachekit.backends.base import BaseBackend
-from cachekit.backends.errors import BackendError, UnsupportedTenantError
+from cachekit.backends.errors import BackendError, MissingTenantError, UnsupportedTenantError
 from cachekit.backends.redis.config import RedisBackendConfig
 from cachekit.backends.redis.error_handler import classify_redis_error
 from cachekit.config.validation import hide_secret
@@ -201,7 +201,7 @@ class PerRequestRedisBackend:
     - Uses centralized classify_redis_error()
     - health_check() doesn't leak tenant_id
     - Implements the TTLInspectable, Lockable, KeyTrackable and TimeoutConfigurable protocols
-    - Fail-fast validation - raises RuntimeError if tenant_id is None
+    - Fail-fast validation - raises MissingTenantError (a RuntimeError) if tenant_id is None
 
     A failed operation raises its BackendError outside the ``except`` block, from the
     cause ``classify_redis_error`` keeps, and from a frame that holds neither the client
@@ -247,12 +247,12 @@ class PerRequestRedisBackend:
         >>> shared.key_prefix
         't:default:'
 
-        None tenant_id raises RuntimeError (fail-fast):
+        None tenant_id raises MissingTenantError, a RuntimeError (fail-fast):
 
         >>> PerRequestRedisBackend(Mock(), tenant_id=None)  # doctest: +IGNORE_EXCEPTION_DETAIL
         Traceback (most recent call last):
             ...
-        RuntimeError: tenant_id cannot be None...
+        cachekit.backends.errors.MissingTenantError: tenant_id cannot be None...
     """
 
     def __init__(
@@ -271,12 +271,12 @@ class PerRequestRedisBackend:
             follow_context: Scope each operation to tenant_context's tenant when one is set
 
         Raises:
-            RuntimeError: If tenant_id is None (fail-fast validation)
+            MissingTenantError: If tenant_id is None (fail-fast validation); a RuntimeError
             TypeError: If tenant_id is not str, bytes, int or UUID (see _encode_tenant)
         """
         # Fail-fast validation
         if tenant_id is None:
-            raise RuntimeError(
+            raise MissingTenantError(
                 "tenant_id cannot be None. Set tenant context via tenant_context.set() "
                 "or ensure tenant_extractor returns non-None value."
             )
@@ -1117,7 +1117,8 @@ class RedisBackendProvider:
             PerRequestRedisBackend with tenant isolation
 
         Raises:
-            RuntimeError: If tenant_context is not set (fail-fast)
+            MissingTenantError: If tenant_context is not set (fail-fast); a RuntimeError. A @cache
+                call that meets it here runs uncached, and its circuit breaker does not count it
             TypeError: If tenant_context holds a type other than str, bytes, int or UUID
         """
         # Extract tenant from ContextVar

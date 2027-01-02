@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import socket
 
-from cachekit.backends.errors import BackendError, BackendErrorType
+from cachekit.backends.errors import BackendError, BackendErrorType, LocalCapacityError
 
 
 def is_pool_exhausted(exc: BaseException) -> bool:
@@ -22,6 +22,21 @@ def is_pool_exhausted(exc: BaseException) -> bool:
     False
     """
     return isinstance(exc, RuntimeError) and str(exc).startswith("Too many objects")
+
+
+def is_value_too_large(exc: BaseException) -> bool:
+    """Whether exc is the server refusing a value over its item size limit (``-I``, 1 MB by default).
+
+    >>> from pymemcache.exceptions import MemcacheServerError
+    >>> is_value_too_large(MemcacheServerError(b"object too large for cache"))
+    True
+    >>> is_value_too_large(MemcacheServerError(b"out of memory storing object"))
+    False
+    """
+    from pymemcache.exceptions import MemcacheServerError
+
+    reply = exc.args[0] if isinstance(exc, MemcacheServerError) and exc.args else b""
+    return reply in (b"object too large for cache", "object too large for cache")
 
 
 def classify_memcached_error(
@@ -75,6 +90,17 @@ def classify_memcached_error(
             key=key,
         )
 
+    # Permanent — the server refused an oversized value: it is healthy, and the value never fits. A
+    # MemcacheServerError, so before the transient branch.
+    if is_value_too_large(exc):
+        return BackendError(
+            message=f"Memcached refused a value over its item size limit during {operation}",
+            error_type=BackendErrorType.PERMANENT,
+            original_exception=exc,
+            operation=operation,
+            key=key,
+        )
+
     # Transient — connection closed, server errors (retriable). Type-only message:
     # pymemcache close/server errors can echo the raw key, and str(e) reaches log
     # sinks (CWE-532). Detail stays on original_exception.
@@ -87,9 +113,9 @@ def classify_memcached_error(
             key=key,
         )
 
-    # Transient — connection pool exhausted: load, not a fault, but it counts toward the circuit breaker like one.
+    # Connection pool exhausted: load in this process, not a fault of the server.
     if is_pool_exhausted(exc):
-        return BackendError(
+        return LocalCapacityError(
             message=f"Memcached connection pool exhausted during {operation}: raise max_pool_size",
             error_type=BackendErrorType.TRANSIENT,
             original_exception=exc,

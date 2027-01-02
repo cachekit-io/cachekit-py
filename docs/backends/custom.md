@@ -93,7 +93,10 @@ a URL) are not prefixes and stay out of `key_prefix`.
 A generic HTTP API backend — useful as a starting point for integrating cloud-based cache services (Cloudflare KV, Vercel KV, etc.). For managed CacheKit Cloud storage, use [`CachekitIOBackend`](cachekitio.md) instead.
 
 ```python notest
+from typing import Optional
+
 from cachekit import cache
+from cachekit.backends.errors import BackendError, BackendErrorType
 import httpx
 
 class HTTPBackend:
@@ -103,33 +106,40 @@ class HTTPBackend:
         self.api_url = api_url
         self.client = httpx.Client()
 
+    def _request(self, method: str, key: str, **kwargs) -> httpx.Response:
+        """Send a request. Raise BackendError: @cache counts nothing else toward its circuit breaker."""
+        try:
+            response = self.client.request(method, f"{self.api_url}/cache/{key}", **kwargs)
+        except httpx.TimeoutException as e:
+            raise BackendError("HTTP timeout", error_type=BackendErrorType.TIMEOUT) from e
+        except httpx.HTTPError as e:
+            raise BackendError("HTTP request failed", error_type=BackendErrorType.TRANSIENT) from e
+        if response.status_code in (401, 403):
+            raise BackendError("HTTP credentials refused", error_type=BackendErrorType.AUTHENTICATION)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise BackendError("HTTP server error", error_type=BackendErrorType.TRANSIENT)
+        if not response.is_success and response.status_code != 404:
+            raise BackendError("HTTP request refused", error_type=BackendErrorType.PERMANENT)
+        return response
+
     def get(self, key: str) -> Optional[bytes]:
         """Retrieve from HTTP API."""
-        response = self.client.get(f"{self.api_url}/cache/{key}")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return response.content
+        response = self._request("GET", key)
+        return None if response.status_code == 404 else response.content
 
     def set(self, key: str, value: bytes, ttl: Optional[int] = None) -> None:
         """Store to HTTP API."""
-        params = {"ttl": ttl} if ttl else {}
-        response = self.client.put(
-            f"{self.api_url}/cache/{key}",
-            content=value,
-            params=params
-        )
-        response.raise_for_status()
+        response = self._request("PUT", key, content=value, params={"ttl": ttl} if ttl else {})
+        if response.status_code == 404:
+            raise BackendError("HTTP endpoint not found", error_type=BackendErrorType.PERMANENT)
 
     def delete(self, key: str) -> bool:
         """Delete from HTTP API."""
-        response = self.client.delete(f"{self.api_url}/cache/{key}")
-        return response.status_code == 200
+        return self._request("DELETE", key).status_code == 200
 
     def exists(self, key: str) -> bool:
         """Check existence via HTTP HEAD."""
-        response = self.client.head(f"{self.api_url}/cache/{key}")
-        return response.status_code == 200
+        return self._request("HEAD", key).status_code == 200
 
 # Use custom backend
 http_backend = HTTPBackend("https://cache-api.company.com")

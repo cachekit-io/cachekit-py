@@ -15,7 +15,7 @@ import threading
 import types
 import warnings
 from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, Optional, Protocol, TypeGuard, Union, runtime_checkable
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, Optional, Protocol, TypeGuard, TypeVar, Union, runtime_checkable
 
 from pydantic import SecretBytes, SecretStr
 
@@ -273,8 +273,8 @@ class FillLockBackend(Protocol):
 
     Contract: the backend's read (``get_with_freshness`` if it has one, else ``get``) raises on a
     failed read and returns None only for an absent entry. An uncontended grant after a None read
-    skips the post-lock re-read (see ``L2MissProbe``); a read that hid a failure as None would lose
-    its only retry.
+    skips the post-lock re-read (see ``L2MissProbe``); a read that hid a failure as None would have
+    the call go on to take the lock and write to a backend that just failed.
     """
 
     def acquire_fill_lock(
@@ -625,6 +625,21 @@ def _written_copy_expiry(
     return 0.0
 
 
+_R = TypeVar("_R")
+
+
+class BackendCallError(Exception):
+    """A backend read or write failed: how the decorator's cache handler reports ``error`` to the wrapper.
+
+    Internal, and never reaches a caller. ``StandardCacheHandler`` raises it only with
+    ``raise_failures``; without it, a failed read is a miss and a failed write is False.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(type(error).__name__)  # no error text: it can carry the cache key (CWE-532)
+        self.error = error
+
+
 def _set_l2(
     handler: Any,
     key: str,
@@ -634,21 +649,26 @@ def _set_l2(
     registry_id: str | None,
     on_track_error: Callable[[str, Exception], None],
     on_report: Optional[Callable[[tuple[float, float]], None]] = None,
-) -> tuple[bool, bool, Optional[float]]:
-    """A buffered L2 write through ``handler``: (stored, tracked, l1_until). ``on_report`` is called with each
+) -> tuple[bool, bool, Optional[float], Optional[Exception]]:
+    """A buffered L2 write through ``handler``: (stored, tracked, l1_until, error). ``on_report`` is called with each
     ``(received, fresh_until)`` the backend reports, as it reports it (``_ReportedDeadlines``).
 
     With a ``registry_id``, the key-registry write rides in the same round trip where the handler can
     (``set_tracked``), and tracked is True: its failure has gone to ``on_track_error``. Otherwise tracked is
     False and the caller tracks a stored key itself. l1_until bounds the writer's L1 copy
-    (``_written_copy_expiry``), None where the backend reports no freshness. getattr: custom CacheHandlerStrategy
-    impls predate set_tracked, as they predate set_streaming.
+    (``_written_copy_expiry``), None where the backend reports no freshness. error is why the backend write
+    failed, from a handler that raises BackendCallError. It is returned, not raised, because a write that
+    failed after its 2xx still bounds the copy. getattr: custom CacheHandlerStrategy impls predate
+    set_tracked, as they predate set_streaming.
     """
     set_tracked = None if registry_id is None else getattr(handler, "set_tracked", None)
     if set_tracked is not None:
-        stored = set_tracked(key, value, ttl, registry_id, on_track_error)
+        try:
+            stored = set_tracked(key, value, ttl, registry_id, on_track_error)
+        except BackendCallError as exc:
+            return False, True, None, exc.error
         if stored is not None:
-            return stored, True, None
+            return stored, True, None, None
     # The instruction-gated miss path: the cached answer is a plain attribute load (getattr's call costs the
     # gate measurably; try is free until it raises), and a backend that cannot report takes its own early return
     # (one set call under a conditional token measured +1.02% on `miss`, this +0.79%).
@@ -659,20 +679,26 @@ def _set_l2(
     if not (write_deadlines_reachable(handler) if reachable is None else reachable):
         # Only thread the SWR kwarg when set: strategy implementations without
         # **metadata (tests, custom handlers) must keep working unchanged.
-        if stale_ttl is not None:
-            return bool(handler.set(key, value, ttl, stale_ttl=stale_ttl)), False, None
-        return bool(handler.set(key, value, ttl)), False, None
+        try:
+            if stale_ttl is not None:
+                return bool(handler.set(key, value, ttl, stale_ttl=stale_ttl)), False, None, None
+            return bool(handler.set(key, value, ttl)), False, None, None
+        except BackendCallError as exc:
+            return False, False, None, exc.error
     # Around the handler's own set, so an override of it still runs.
     seen: list[tuple[float, float]] = [] if on_report is None else _ReportedDeadlines(on_report)
     token = _WRITE_DEADLINES.set(seen)
+    error: Optional[Exception] = None
     try:
         if stale_ttl is not None:
             stored = bool(handler.set(key, value, ttl, stale_ttl=stale_ttl))
         else:
             stored = bool(handler.set(key, value, ttl))
+    except BackendCallError as exc:
+        stored, error = False, exc.error
     finally:
         _WRITE_DEADLINES.reset(token)
-    return stored, False, _written_copy_expiry(getattr(handler, "backend", None), seen, stored, ttl)
+    return stored, False, _written_copy_expiry(getattr(handler, "backend", None), seen, stored, ttl), error
 
 
 class _ReportedDeadlines(list[tuple[float, float]]):
@@ -742,8 +768,8 @@ class L2MissProbe:
     ``clean_miss`` is set only where the backend's own read returned None: its freshness read
     (CachekitIO), or ``get`` on a backend without one (Redis). Every backend with
     ``acquire_fill_lock`` raises on a failed read rather than returning None. Any other read leaves
-    it False, which costs only a re-read. A read that failed is reported to the caller as a miss too, but leaves it
-    False, so anything other than a confirmed miss reads as "not known to be absent".
+    it False, which costs only a re-read: an entry that did not decode, or whose tenant did not resolve,
+    reads as a miss to the caller too.
     """
 
     __slots__ = ("clean_miss",)
@@ -757,11 +783,10 @@ _l2_miss_probe: contextvars.ContextVar[L2MissProbe | None] = contextvars.Context
 
 @contextlib.contextmanager
 def probe_l2_miss(probe: L2MissProbe) -> Iterator[None]:
-    """Scope an async L2 read so ``probe`` tells a clean miss from a swallowed read failure.
+    """Scope an async L2 read so ``probe`` tells a clean miss from an entry that could not be used.
 
-    The read paths report both as None; the decorator's miss path needs the difference, because
-    after a failed read the entry may still be live and the post-lock double-check is its only
-    retry.
+    The read paths report both as None. The decorator skips the post-lock double-check only after a
+    clean miss. A failed backend read gets there in neither form: it ends the call's backend requests.
     """
     token = _l2_miss_probe.set(probe)
     try:
@@ -1588,7 +1613,7 @@ class CacheSerializationHandler:
             and self._is_cachekit_arrow()
         )
 
-    def write_serialized_to(self, sink: BinaryIO, data: Any) -> None:
+    def write_serialized_to(self, sink: BinaryIO, data: Any, max_bytes: int | None = None) -> None:
         """Streaming twin of :meth:`serialize_data`: write the SAME envelope bytes into
         ``sink`` without ever materializing the payload in memory.
 
@@ -1600,11 +1625,12 @@ class CacheSerializationHandler:
 
         The L2 oversized-entry ceiling (``max_value_size``, issue #163) is enforced
         incrementally mid-stream instead of on the finished blob — same limit, same ValueError,
-        but an over-limit stream aborts early instead of materializing first.
+        but an over-limit stream aborts early instead of materializing first. ``max_bytes`` is a
+        lower limit for this call.
 
         Raises:
             TypeError: If data is not a DataFrame or dict of arrays
-            ValueError: If the envelope would exceed max_value_size
+            ValueError: If the envelope would exceed max_value_size or max_bytes
             SerializationError: If Arrow serialization fails
         """
         from cachekit.serializers.arrow_serializer import ArrowSerializer  # already loaded on the arrow path
@@ -1618,7 +1644,8 @@ class CacheSerializationHandler:
         metadata = serializer.serialization_metadata()
         prefix = self._frame_prefix(metadata.to_dict())
         sink.write(prefix)
-        budget = get_settings().max_value_size - len(prefix)
+        limit = get_settings().max_value_size
+        budget = (limit if max_bytes is None else min(limit, max_bytes)) - len(prefix)
         serializer.serialize_to_sink(data, sink, max_bytes=budget)
 
     def deserialize_l1(
@@ -1973,7 +2000,8 @@ class StoreOutcome(NamedTuple):
     already reported: the caller must not track the key again. l1_until is the instant the
     caller's L1 copy must stop serving by (``_written_copy_expiry``; None keeps the stated ttl).
     skipped says an invalidation since the caller's ``epoch`` stopped the write (stored is then
-    False; see ``store_result``).
+    False; see ``store_result``). error is why the backend write failed, or None: a value that
+    failed to serialize was never sent, so it has none.
     """
 
     envelope: Optional[bytes]
@@ -1982,6 +2010,7 @@ class StoreOutcome(NamedTuple):
     tracked: bool = False
     l1_until: Optional[float] = None
     skipped: bool = False
+    error: Optional[Exception] = None
 
 
 class CacheOperationHandler:
@@ -2225,6 +2254,8 @@ class CacheOperationHandler:
                 deserialized = self.serialization_handler.deserialize_data(cached_data, cache_key, args, kwargs)
                 return CacheHit(deserialized, cached_data, len(cached_data))
             return None
+        except BackendCallError:
+            raise  # not a miss: the wrapper counts it and skips L2 for the rest of the call
         except KeyringConfigurationError:
             # LOCAL keyring config fault (bad tenant_id, bad keyring entry index, or
             # an EncryptionWrapper construction fault) — never a legitimate miss, and not tamper. Re-raised past the broad
@@ -2276,6 +2307,8 @@ class CacheOperationHandler:
             get_logger().cache_hit(cache_key, "Backend(stale)" if is_stale else "Backend")
             deserialized = self.serialization_handler.deserialize_data(cached_data, cache_key, args, kwargs)
             return (CacheHit(deserialized, cached_data, len(cached_data)), is_stale, fresh_for)
+        except BackendCallError:
+            raise  # see get_cached_value
         except KeyringConfigurationError:
             # LOCAL keyring config fault (bad tenant_id, bad keyring entry index, or
             # an EncryptionWrapper construction fault) — never a legitimate miss, and not tamper. Re-raised past the broad
@@ -2320,6 +2353,8 @@ class CacheOperationHandler:
             get_logger().cache_hit(cache_key, "Backend(stale)" if is_stale else "Backend")
             deserialized = self.serialization_handler.deserialize_data(cached_data, cache_key, args, kwargs)
             return (CacheHit(deserialized, cached_data, len(cached_data)), is_stale, fresh_for)
+        except BackendCallError:
+            raise  # see get_cached_value
         except KeyringConfigurationError:
             # LOCAL keyring config fault (bad tenant_id, bad keyring entry index, or
             # an EncryptionWrapper construction fault) — never a legitimate miss, and not tamper. Re-raised past the broad
@@ -2376,6 +2411,8 @@ class CacheOperationHandler:
                 deserialized = self.serialization_handler.deserialize_data(cached_data, cache_key, args, kwargs)
                 return CacheHit(deserialized, cached_data, len(cached_data))
             return None
+        except BackendCallError:
+            raise  # not a miss: the wrapper counts it and skips L2 for the rest of the call
         except KeyringConfigurationError:
             # LOCAL keyring config fault (bad tenant_id, bad keyring entry index, or
             # an EncryptionWrapper construction fault) — never a legitimate miss, and not tamper. Re-raised past the broad
@@ -2488,14 +2525,16 @@ class CacheOperationHandler:
                 return StoreOutcome(envelope=serialized_data, stored=False, skipped=True)
             if defer is not None and defer(serialized_data):
                 return StoreOutcome(envelope=serialized_data, stored=False, deferred=True)
-            stored, tracked, l1_until = _set_l2(
+            stored, tracked, l1_until, error = _set_l2(
                 self._cache_handler, cache_key, serialized_data, ttl, stale_ttl, registry_id, on_track_error
             )
             if stored:
                 get_logger().cache_stored(cache_key, ttl)
 
             # The envelope goes to L1 even when the backend write failed (L1 serves it only within the per-entry share)
-            return StoreOutcome(envelope=serialized_data, stored=bool(stored), tracked=tracked, l1_until=l1_until)
+            return StoreOutcome(serialized_data, bool(stored), tracked=tracked, l1_until=l1_until, error=error)
+        except BackendCallError as exc:  # the stream's: _set_l2 returns a buffered write's
+            return StoreOutcome(envelope=None, stored=False, error=exc.error)
         except (InteropError, KeyringConfigurationError):
             # Interop/v1 data-model rejection (spec-mandated; matches cachekit-ts), or
             # a LOCAL keyring config fault, which a cold key first hits here, on the
@@ -2689,6 +2728,8 @@ class StandardCacheHandler:
         backend: BaseBackend,
         backpressure_controller: BackpressureController | None = None,
         ttl_refresh_threshold: float = 0.5,
+        *,
+        raise_failures: bool = False,
     ):
         """Initialize with backend and optional features.
 
@@ -2696,11 +2737,30 @@ class StandardCacheHandler:
             backend: Backend instance (implements BaseBackend protocol)
             backpressure_controller: Optional BackpressureController for request limiting
             ttl_refresh_threshold: Threshold for TTL refresh (0.0-1.0, default 0.5 = 50%)
+            raise_failures: Raise BackendCallError for a failed read or write, once logged, instead of
+                reporting a miss or False. The decorator sets it: its circuit breaker has to tell a
+                failed read from a miss. Deletes never raise.
         """
         self.backend = backend
         self._write_deadlines_reachable: Optional[bool] = None  # see write_deadlines_reachable
         self.backpressure_controller = backpressure_controller
         self.ttl_refresh_threshold = ttl_refresh_threshold
+        self._raise_failures = raise_failures
+
+    def _failed(self, error: Exception, result: _R) -> _R:
+        """``result``, what a failed read or write returns; or, with ``raise_failures``, raise the failure."""
+        if self._raise_failures:
+            # Callers hold the error in a frame its traceback runs through: a reference cycle, which would
+            # keep the payload in those frames until the cyclic GC runs. It is logged without a traceback.
+            link: BaseException | None = error
+            # Causes only: __context__ also reaches an exception the caller is handling, which is theirs.
+            for _ in range(8):  # bounded, as a chain can be made to loop
+                if link is None:
+                    break
+                link.__traceback__ = None
+                link = link.__cause__
+            raise BackendCallError(error)
+        return result
 
     def _with_backpressure_and_timeout(self, operation, *args, **kwargs):
         """Execute operation under backpressure control.
@@ -2777,10 +2837,10 @@ class StandardCacheHandler:
             return value
         except BackendError as e:
             get_logger().error(f"Backend error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
         except Exception as e:
             get_logger().error(f"Unexpected error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
 
     def get_buffer(self, key: str) -> Optional[BufferHandle]:
         """Return a zero-copy buffer handle for key if the backend supports it (#171), else None.
@@ -2814,10 +2874,10 @@ class StandardCacheHandler:
             return _normalize_freshness_hit(self._with_backpressure_and_timeout(self.backend.get_with_freshness, key))
         except BackendError as e:
             get_logger().error(f"Backend error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
         except Exception as e:
             get_logger().error(f"Unexpected error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
 
     async def get_with_freshness_async(self, key: str) -> Optional[tuple[bytes, bool, Optional[int]]]:
         """Async variant of :meth:`get_with_freshness` (sync backend call in the thread pool)."""
@@ -2831,10 +2891,10 @@ class StandardCacheHandler:
             return _normalize_freshness_hit(hit)
         except BackendError as e:
             get_logger().error(f"Backend error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
         except Exception as e:
             get_logger().error(f"Unexpected error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
 
     def set(
         self, key: str, value: Union[str, bytes], ttl: Optional[int] = None, stale_ttl: Optional[int] = None, **metadata
@@ -2864,10 +2924,10 @@ class StandardCacheHandler:
             return True
         except BackendError as e:
             get_logger().error(f"Backend error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         except Exception as e:
             get_logger().error(f"Unexpected error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
 
     def set_tracked(
         self,
@@ -2891,10 +2951,10 @@ class StandardCacheHandler:
             track_error = self._with_backpressure_and_timeout(self.backend._set_tracked, key, value, ttl, registry_id)  # type: ignore[attr-defined]
         except BackendError as e:
             get_logger().error(f"Backend error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         except Exception as e:
             get_logger().error(f"Unexpected error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         if track_error is not None:
             on_track_error(key, track_error)
         return True
@@ -2916,7 +2976,7 @@ class StandardCacheHandler:
             return True
         except BackendError as e:
             get_logger().error(f"Backend error streaming key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         except Exception as e:
             # Producer-side failure (serialization error, max_value_size budget): the backend
             # already discarded its partial write; surface the real cause, not a backend error.
@@ -2935,7 +2995,7 @@ class StandardCacheHandler:
             return True
         except BackendError as e:
             get_logger().error(f"Backend error streaming key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         except Exception as e:
             get_logger().error(f"Streaming serialization failed for key {redact_cache_key(key)}: {redact_error_for_log(e)}")
             return False
@@ -2992,10 +3052,10 @@ class StandardCacheHandler:
             return value
         except BackendError as e:
             get_logger().error(f"Backend error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
         except Exception as e:
             get_logger().error(f"Unexpected error getting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return None
+            return self._failed(e, None)
 
     async def set_async(
         self, key: str, value: Union[str, bytes], ttl: Optional[int] = None, stale_ttl: Optional[int] = None, **metadata
@@ -3019,10 +3079,10 @@ class StandardCacheHandler:
             return True
         except BackendError as e:
             get_logger().error(f"Backend error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         except Exception as e:
             get_logger().error(f"Unexpected error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
 
     async def set_tracked_async(
         self,
@@ -3045,10 +3105,10 @@ class StandardCacheHandler:
             )
         except BackendError as e:
             get_logger().error(f"Backend error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         except Exception as e:
             get_logger().error(f"Unexpected error setting key {redact_cache_key(key)}: {redact_error_for_log(e)}")
-            return False
+            return self._failed(e, False)
         if track_error is not None:
             on_track_error(key, track_error)
         return True

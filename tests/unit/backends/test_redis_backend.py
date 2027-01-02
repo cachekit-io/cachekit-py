@@ -21,7 +21,9 @@ calling context's tenant (see ``TestProviderIssuedBackendFollowsTheCallingTenant
 
 Regression coverage: an unsupported tenant id type raises through ``@cache`` on both
 paths, never degraded or counted by the circuit breaker
-(see ``TestUnsupportedTenantIdRaisesThroughTheDecorator``).
+(see ``TestUnsupportedTenantIdRaisesThroughTheDecorator``). A missing tenant, met while
+resolving the backend, runs uncached and is not counted either
+(see ``TestMissingTenantAtResolutionRunsUncached``).
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 import redis
+import time_machine
 from redis.commands.core import Script
 from redis.connection import Encoder
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -1192,6 +1195,78 @@ class TestUnsupportedTenantIdRaisesThroughTheDecorator:
         assert calls == []
         breaker = lookup.get_health_status()["circuit_breaker"]
         assert (breaker["state"], breaker["failure_count"]) == ("closed", 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tenant_backend", ["call-time-provider"], indirect=True)
+class TestMissingTenantAtResolutionRunsUncached:
+    """A call with no tenant set that has to resolve its backend through get_backend() runs uncached.
+
+    It says nothing about backend health, so it leaves the breaker every tenant shares alone. Counted
+    as a failure, five such calls turned caching off for all of them."""
+
+    @_BOTH_PATHS
+    async def test_breaker_stays_closed_and_a_later_tenant_is_cached(self, tenant_backend, caplog, is_async):
+        _, fake = tenant_backend
+        calls: list = []
+        lookup = _decorate(is_async, calls, l1_enabled=False)
+
+        with as_tenant(None):
+            assert [await _call(lookup, n) for n in range(10)] == list(range(10))
+
+        assert calls == list(range(10))
+        assert fake._store == {}
+        breaker = lookup.get_health_status()["circuit_breaker"]
+        assert (breaker["state"], breaker["failure_count"]) == ("closed", 0)
+        # Not silent: each uncached call names the cause.
+        assert sum("MissingTenantError" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING) >= 10
+
+        with as_tenant("tenant-b"):
+            assert [await _call(lookup, 1), await _call(lookup, 1)] == [1, 1]
+        assert calls == [*range(10), 1]  # the second call was a hit
+        assert {key.split(":", 2)[1] for key in fake.entry_keys()} == {"tenant-b"}
+
+    @_BOTH_PATHS
+    async def test_hands_back_its_half_open_probe_slot(self, tenant_backend, live_breakers, is_async):
+        """Kept, the slots of a few tenant-less calls would spend the cycle's probe budget, and the
+        breaker would reject the calls that could close it."""
+        calls: list = []
+        lookup = _decorate(is_async, calls, l1_enabled=False)
+        (breaker,) = live_breakers
+        with time_machine.travel(1_000_000.0, tick=False) as clock:
+            for _ in range(breaker.config.failure_threshold):
+                breaker.record_failure()
+            clock.shift(breaker.config.timeout_seconds + 1)
+
+            with as_tenant(None):
+                for n in range(breaker.config.half_open_requests + 1):
+                    assert await _call(lookup, n) == n
+            assert lookup.get_health_status()["circuit_breaker"]["state"] == "half_open"
+
+            with as_tenant("tenant-b"):
+                for n in range(breaker.config.success_threshold):
+                    await _call(lookup, n)
+            assert lookup.get_health_status()["circuit_breaker"]["state"] == "closed"
+
+    @_BOTH_PATHS
+    @pytest.mark.parametrize(
+        "error", [RedisConnectionError("refused"), RuntimeError("pool broke")], ids=["connection", "runtime-error"]
+    )
+    async def test_any_other_resolution_failure_still_counts(self, tenant_backend, monkeypatch, is_async, error):
+        from cachekit.backends.provider import BackendProviderInterface
+        from cachekit.di import DIContainer
+
+        monkeypatch.setitem(
+            DIContainer()._singletons, BackendProviderInterface, SimpleNamespace(get_backend=Mock(side_effect=error))
+        )
+        calls: list = []
+        lookup = _decorate(is_async, calls, l1_enabled=False)
+
+        with as_tenant("tenant-b"):
+            assert await _call(lookup, 1) == 1
+
+        assert calls == [1]
+        assert lookup.get_health_status()["circuit_breaker"]["failure_count"] == 1
 
 
 @pytest.mark.unit

@@ -276,15 +276,16 @@ class FeatureOrchestrator:
         if self._circuit_breaker:
             self._circuit_breaker._on_success(cycle)
 
-    def release_probe(self, cycle: int) -> None:
+    def release_probe(self, cycle: Optional[int]) -> None:
         """Give back the HALF_OPEN probe slot of an admitted request that ends with no outcome.
 
         For the decorated function's own exception: it says nothing about backend
         health, so it is not a failure, and the next request probes in its place.
         ``cycle`` is what ``admit`` returned for the request; a slot from any other
-        cycle stays spent (see ``CircuitBreaker.release_probe``).
+        cycle stays spent (see ``CircuitBreaker.release_probe``). None, a rejected request,
+        holds no slot.
         """
-        if self._circuit_breaker:
+        if self._circuit_breaker and cycle is not None:
             self._circuit_breaker.release_probe(cycle)
 
     def record_cache_operation(

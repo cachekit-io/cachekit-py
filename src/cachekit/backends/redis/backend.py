@@ -15,16 +15,20 @@ from cachekit.backends._uninterrupted import _ClearedOnInterrupt
 from cachekit.backends.base import BackendError
 from cachekit.backends.provider import CacheClientProvider, PooledClientProvider
 from cachekit.backends.redis.config import RedisBackendConfig
-from cachekit.backends.redis.error_handler import kept_cause
+from cachekit.backends.redis.error_handler import classify_redis_error, kept_cause
 from cachekit.config.validation import hide_secret, reveal_secret
 from cachekit.di import DIContainer
 
 
 def _command_error(command: str, operation: str, exc: Exception, key: Optional[str] = None) -> BackendError:
-    """The BackendError for a failed Redis command: a type-only message, and the cause ``kept_cause`` keeps."""
-    return BackendError(
+    """The BackendError for a failed Redis command: a type-only message, and the cause ``kept_cause`` keeps.
+    Typed as the tenant-scoped backend types it: the circuit breaker counts by type, and a refusal such as
+    OOM or WRONGTYPE comes from a Redis that is up."""
+    classified = classify_redis_error(exc, operation=operation, key=key)
+    return type(classified)(
         message=f"Redis {command} failed: {type(exc).__name__}",
-        original_exception=kept_cause(exc),
+        error_type=classified.error_type,
+        original_exception=classified.original_exception,
         operation=operation,
         key=key,
     )

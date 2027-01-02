@@ -30,7 +30,7 @@ from typing import Optional
 
 from prometheus_client import Counter
 
-from cachekit.backends.errors import BackendError, BackendErrorType
+from cachekit.backends.errors import BackendErrorType, LocalCapacityError
 
 
 def _get_or_create_metric(metric_class, name: str, description: str, label_names: Optional[list] = None):
@@ -196,7 +196,7 @@ class _Permit(ContextDecorator):
                     serializer="",
                     namespace="",
                 ).inc()
-                raise BackendError("Request queue full", error_type=BackendErrorType.TRANSIENT)
+                raise LocalCapacityError("Request queue full", error_type=BackendErrorType.TRANSIENT)
             c._queue_depth += 1  # We're now in the queue
 
         # Phase 2: Try to acquire execution permit. Until __enter__ returns, __exit__ will
@@ -212,7 +212,7 @@ class _Permit(ContextDecorator):
                 if not acquired:
                     c._rejected_count += 1
             if not acquired:
-                raise BackendError("Failed to acquire permit", error_type=BackendErrorType.TIMEOUT)
+                raise LocalCapacityError("Failed to acquire permit", error_type=BackendErrorType.TIMEOUT)
         except BaseException:
             if in_queue:
                 with c._lock:

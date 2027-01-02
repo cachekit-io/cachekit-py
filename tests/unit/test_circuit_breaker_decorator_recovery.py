@@ -40,7 +40,7 @@ import time_machine
 
 from cachekit import cache
 from cachekit.backends.errors import BackendError, BackendErrorType
-from cachekit.cache_handler import CacheOperationHandler, StandardCacheHandler
+from cachekit.cache_handler import BackendCallError, CacheOperationHandler, StandardCacheHandler
 from cachekit.config.nested import CircuitBreakerConfig as NestedCircuitBreakerConfig
 from cachekit.config.validation import ConfigurationError
 from cachekit.decorators import wrapper as wrapper_module
@@ -547,7 +547,7 @@ class TestL1HitsBypassTheBreaker:
         assert backend.gets == gets
         assert breaker.state == CircuitState.OPEN
 
-    async def test_open_breaker_l1_miss_runs_uncached(self, is_async, resolver, backend, live_breakers, clock):
+    async def test_open_breaker_l1_miss_fills_l1_without_l2(self, is_async, resolver, backend, live_breakers, clock):
         executions: list[str] = []
         fn = _decorate(f"cbl1-open-miss-{is_async}", is_async=is_async, executions=executions, l1_enabled=True)
         (breaker,) = live_breakers
@@ -558,7 +558,7 @@ class TestL1HitsBypassTheBreaker:
         for _ in range(2):
             assert await _call(fn, "cold") == "v:cold"
 
-        assert executions == ["hot", "cold", "cold"]  # ran each time: nothing was cached
+        assert executions == ["hot", "cold"]  # the second call is an L1 hit
         assert (backend.gets, backend.sets) == (gets, sets)
         assert breaker.state == CircuitState.OPEN
 
@@ -789,7 +789,7 @@ def _failing_while(down: threading.Event, method: Callable[..., Any]) -> Callabl
         async def async_failing(*args: Any, **kwargs: Any) -> Any:
             result = await method(*args, **kwargs)
             if down.is_set():
-                raise ConnectionError("backend unreachable")
+                raise BackendCallError(BackendError("backend unreachable", error_type=BackendErrorType.TRANSIENT))
             return result
 
         return async_failing
@@ -797,7 +797,7 @@ def _failing_while(down: threading.Event, method: Callable[..., Any]) -> Callabl
     def failing(*args: Any, **kwargs: Any) -> Any:
         result = method(*args, **kwargs)
         if down.is_set():
-            raise ConnectionError("backend unreachable")
+            raise BackendCallError(BackendError("backend unreachable", error_type=BackendErrorType.TRANSIENT))
         return result
 
     return failing
@@ -813,8 +813,7 @@ class TestLateProbesOfAnEarlierCycle:
     """
 
     _SLOW = 2
-    # (is_async, backend, where the slow probes wait, id). A lock double-check whose read
-    # fails only logs it, so a failure there lands on the write the lock rows already cover.
+    # (is_async, backend, where the slow probes wait, id).
     _PATHS = [
         (False, _CountingBackend, "function", "sync-function"),
         (False, _CountingBackend, "l2-read", "sync-l2-read"),
@@ -858,7 +857,6 @@ class TestLateProbesOfAnEarlierCycle:
             pytest.param(is_async, backend_cls, slow_at, outcome, id=f"{name}-{outcome}")
             for is_async, backend_cls, slow_at, name in _PATHS
             for outcome in ("success", "failure")
-            if outcome == "success" or slow_at != "lock-double-check"
         ],
     )
     async def test_late_outcomes_do_not_decide_a_later_cycle(
@@ -895,8 +893,7 @@ class TestLateProbesOfAnEarlierCycle:
                 return real_get(key)
 
             backend.get = get  # type: ignore[method-assign]
-        # A backend error is logged and swallowed below the wrapper, so it never reaches the
-        # breaker; a raise from the handler call itself does, and is what `down` injects.
+        # What StandardCacheHandler raises for a failed read or write, injected once the call has run.
         for owner, name in (
             (CacheOperationHandler, "get_cached_value"),
             (CacheOperationHandler, "get_cached_value_async"),
