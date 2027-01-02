@@ -289,7 +289,13 @@ alike. It raises on an L1 hit too, and while the circuit breaker is open. It is 
 a cache fault: the call does not fall back to running uncached, and it does not count against
 the function's circuit breaker, which every tenant of that function shares.
 
-The check needs the function's backend. A function whose backend is resolved at its first call
+With a backend provider of your own that returns `RedisBackendProvider.get_backend()`, a call with
+no tenant set that has to resolve the function's backend runs uncached. It logs a
+`client_creation` WARNING naming `MissingTenantError` and does not count against the circuit
+breaker. Once a call with a tenant set has resolved the backend, a call with no tenant set uses
+that tenant.
+
+The type check needs the function's backend. A function whose backend is resolved at its first call
 (see the resolution order below) skips the check until then. That covers a call made while the
 circuit breaker is open before the backend was ever resolved, which runs the function uncached.
 The check is on the id's type only. L1 is shared by every tenant (see

@@ -197,3 +197,13 @@ class UnsupportedTenantError(TypeError):
     of the function shares. It reaches the caller before the decorated function runs. A
     ``TypeError``, so ``except TypeError`` still catches it.
     """
+
+
+class MissingTenantError(RuntimeError):
+    """A tenant-scoped backend was asked for with no tenant set.
+
+    Deliberately not a ``BackendError``: it says nothing about the cache's health. A ``@cache``
+    call that meets it while resolving its backend runs uncached and is not counted against the
+    circuit breaker, which every tenant of the function shares. A ``RuntimeError``, so
+    ``except RuntimeError`` still catches it.
+    """

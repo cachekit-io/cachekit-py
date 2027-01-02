@@ -25,7 +25,7 @@ from .._rust_serializer import HitCounter, HitMemo
 # memoises compute one key. rust/src/l1_hit.rs documents which calls it takes and the memo's bounds.
 from .._rust_serializer import memo_key as _memo_key
 from ..backends.base import _WRITE_DEADLINES
-from ..backends.errors import BackendError, UnsupportedTenantError
+from ..backends.errors import BackendError, MissingTenantError, UnsupportedTenantError
 from ..cache_handler import (
     CacheHandlerStrategy,
     CacheHit,
@@ -2479,9 +2479,15 @@ def create_cache_wrapper(
                 raise
             except Exception as e:
                 # Guard clause: Client creation failed - early return with fallback
+                missing_tenant = isinstance(e, MissingTenantError)
+                if missing_tenant:
+                    # No tenant to build a backend for (RedisBackendProvider.get_backend): says nothing
+                    # about backend health, and every tenant of the function shares this breaker.
+                    features.release_probe(probe_cycle)
                 features.handle_cache_error(
                     error=e,
                     operation="client_creation",
+                    count_toward_breaker=not missing_tenant,
                     cycle=probe_cycle,
                     cache_key=cache_key or "unknown",
                     namespace=namespace or "default",
@@ -2982,9 +2988,13 @@ def create_cache_wrapper(
                 except Exception as e:
                     # If Redis connection fails, execute function without caching - RETURN EARLY
                     # This prevents the decorator from breaking the application
+                    missing_tenant = isinstance(e, MissingTenantError)
+                    if missing_tenant:
+                        features.release_probe(probe_cycle)  # not a backend outcome: see sync_wrapper
                     features.handle_cache_error(
                         error=e,
                         operation="client_creation",
+                        count_toward_breaker=not missing_tenant,
                         cycle=probe_cycle,
                         cache_key=cache_key or "unknown",
                         namespace=namespace or "default",
