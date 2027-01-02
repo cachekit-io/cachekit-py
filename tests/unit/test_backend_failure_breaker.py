@@ -22,6 +22,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import fakeredis
 import pytest
 import redis
 import time_machine
@@ -143,8 +144,9 @@ def _outcomes(breaker: CircuitBreaker, monkeypatch: pytest.MonkeyPatch) -> list[
         real = getattr(breaker, name)
 
         def spy(*args: Any, _name: str = name, _real: Any = real, **kwargs: Any) -> Any:
-            seen.append(_name)
-            return _real(*args, **kwargs)
+            result = _real(*args, **kwargs)
+            seen.append(_name)  # after: a test that waits for the outcome then reads the breaker's state
+            return result
 
         monkeypatch.setattr(breaker, name, spy)
     return seen
@@ -487,6 +489,83 @@ class TestOpenSkipsOnlyL2:
         assert runs == [1]
 
 
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+class TestRealBackends:
+    """The calls each shipped backend is really read and written through."""
+
+    @pytest.mark.parametrize("fails", ["GET", "SET"])
+    async def test_tenant_scoped_redis(self, request, is_async, fails, live_breakers, monkeypatch):
+        """Its write and its key-registry entry go in one pipeline."""
+        client = fakeredis.FakeRedis()
+        sent: list[str] = []
+
+        def send(real: Callable[..., Any], command: str) -> Callable[..., Any]:
+            def sending(*args: Any, **kwargs: Any) -> Any:
+                sent.append(command)
+                if command == fails:
+                    raise redis.ConnectionError("connection lost")
+                return real(*args, **kwargs)
+
+            return sending
+
+        monkeypatch.setattr(client, "get", send(client.get, "GET"))
+        monkeypatch.setattr(client, "pipeline", send(client.pipeline, "SET"))
+        fn, _ = _decorate(request, is_async, PerRequestRedisBackend(client, "t"), distributed_lock=False)
+        (breaker,) = live_breakers
+        seen = _outcomes(breaker, monkeypatch)
+
+        for i in range(_THRESHOLD + 1):
+            assert await _call(fn, i) == f"v:{i}"
+        assert sent == (["GET"] if fails == "GET" else ["GET", "SET"]) * _THRESHOLD
+        assert seen == ["_on_failure"] * _THRESHOLD
+        assert breaker.state == CircuitState.OPEN
+
+    @pytest.mark.parametrize("fails", ["get_error", "set_error"])
+    @pytest.mark.parametrize("make_error", [_transient, RuntimeError], ids=["backend-error", "not-a-backend-error"])
+    async def test_freshness_reads(self, request, is_async, fails, make_error, live_breakers):
+        """A stale-while-revalidate backend (CacheKit Cloud) is read through get_with_freshness."""
+        backend = _SWRBackend()
+        setattr(backend, fails, make_error)
+        fn, _ = _decorate(request, is_async, backend, stale_ttl=300)
+        (breaker,) = live_breakers
+        for i in range(_THRESHOLD):
+            assert await _call(fn, i) == f"v:{i}"
+        assert backend.requests == (["get"] if fails == "get_error" else ["get", "set"]) * _THRESHOLD
+        assert breaker.state == (CircuitState.OPEN if make_error is _transient else CircuitState.CLOSED)
+
+    async def test_streamed_write(self, request, tmp_path, is_async, live_breakers, monkeypatch):
+        """A sync Arrow write streams to the File backend. Neither it nor an OPEN breaker puts the value in L1."""
+        pa = pytest.importorskip("pyarrow")
+        monkeypatch.setattr(FileBackend, "set_streaming", _raise_transient)
+        monkeypatch.setattr(FileBackend, "set", _raise_transient)
+        backend = FileBackend(FileBackendConfig(cache_dir=tmp_path))
+        fn, runs = _decorate(request, is_async, backend, body=lambda x: pa.table({"x": [x]}), serializer="arrow")
+        (breaker,) = live_breakers
+        for i in range(_THRESHOLD):
+            await _call(fn, i)
+        assert breaker.state == CircuitState.OPEN
+
+        runs.clear()
+        for _ in range(2):
+            await _call(fn, "x")
+        assert runs == (["x"] if is_async else ["x", "x"])  # an async write never streams
+
+    async def test_no_breaker(self, request, is_async):
+        """With the breaker off, a failed read still ends the call's backend requests and fills L1."""
+        backend = _Backend()
+        backend.down()
+        knobs = NestedCircuitBreakerConfig(enabled=False)
+        fn, runs = _decorate(request, is_async, backend, circuit_breaker=knobs)
+        for i in range(_THRESHOLD + 1):
+            assert [await _call(fn, i) for _ in range(2)] == [f"v:{i}"] * 2
+        assert backend.requests == ["get"] * (_THRESHOLD + 1)
+        assert len(runs) == _THRESHOLD + 1
+
+
+def _raise_transient(*_: Any, **__: Any) -> None:
+    raise _transient()
+
+
 class TestOpenWithOtherFeatures:
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     async def test_encrypted_value_goes_to_l1_as_ciphertext(self, is_async, live_breakers):
@@ -653,6 +732,36 @@ async def test_failed_revalidation_write_counts(request, is_async, live_breakers
             break
         await asyncio.sleep(0.005)
     assert breaker.failure_count == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_refused_revalidation_write_returns_no_slot(request, is_async, live_breakers, clock, monkeypatch):
+    """The stale hit's success spent the slot. Returned as well, it would admit probes past the cycle's budget."""
+    backend, refused = _SWRBackend(), threading.Event()
+    fn, _ = _decorate(request, is_async, backend, stale_ttl=300, l1_enabled=False)
+    (breaker,) = live_breakers
+    await _call(fn, 1)
+
+    def refuse() -> BackendError:
+        refused.set()
+        return BackendError("value too large", error_type=BackendErrorType.PERMANENT)
+
+    backend.set_error = refuse
+    _trip(breaker)
+    clock.shift(_PAST_TIMEOUT)
+    seen = _outcomes(breaker, monkeypatch)
+    threads = set(threading.enumerate())
+    tasks = asyncio.all_tasks()
+    assert await _call(fn, 1) == "v:1"
+    if is_async:
+        await asyncio.gather(*(asyncio.all_tasks() - tasks))
+    else:
+        for thread in set(threading.enumerate()) - threads:
+            if thread.name == "cachekit-swr-revalidate":
+                thread.join(10)
+    assert await asyncio.to_thread(refused.wait, 10)
+    assert seen == ["_on_success"]
+    assert breaker._half_open_total_attempts == 1
 
 
 @pytest.mark.parametrize(("is_async", "backend_cls"), _PATHS)

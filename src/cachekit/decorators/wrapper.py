@@ -1009,18 +1009,19 @@ def create_cache_wrapper(
             )
             _handler_backend = resolved
 
-    def _count_l2_failure(error: Exception, cycle: int) -> None:
+    def _count_l2_failure(error: Exception, cycle: int, *, holds_slot: bool = True) -> None:
         """Report a failed backend read or write to the circuit breaker, for the admission ``cycle``.
 
         Only what BackendErrorClassifier counts is a failure. Anything else (an oversized value, a
         rejected credential, an exhausted connection pool) says nothing about the backend's health, so
-        the call ends with no outcome and its HALF_OPEN probe slot goes to the next one.
+        the call ends with no outcome and its HALF_OPEN probe slot goes to the next one. holds_slot is
+        False for a revalidation's write: its call's stale hit was a success, which spent the slot.
         """
         if features.circuit_breaker is None:
             return
         if BackendErrorClassifier.is_circuit_breaker_failure(error):
             features.circuit_breaker.record_failure(error, cycle=cycle)
-        else:
+        elif holds_slot:
             features.release_probe(cycle)
 
     def _l2_failed(error: Exception, operation: str, cache_key: str, started: float, cycle: int) -> None:
@@ -1614,7 +1615,7 @@ def create_cache_wrapper(
             return  # invalidated while it ran: the result may predate it, so neither write runs
         stored, tracked, l1_until, error = await _set_l2_async(cache_key, serialized_data)
         if error is not None:
-            _count_l2_failure(error, cycle)
+            _count_l2_failure(error, cycle, holds_slot=False)
         # Refresh L1 with the new fresh bytes (mirrors the miss-path store), bounded by the write (API-103).
         _put_l1_written(cache_key, serialized_data, l1_until, twin=_twin_key(call_args, call_kwargs), epoch=epoch)
         if stored and not tracked:
@@ -1662,7 +1663,7 @@ def create_cache_wrapper(
             handler = operation_handler.cache_handler
             stored, _, l1_until, error = _set_l2(handler, cache_key, serialized_data, ttl, _stale_ttl, None, _warn_track_failure)
             if error is not None:
-                _count_l2_failure(error, cycle)
+                _count_l2_failure(error, cycle, holds_slot=False)
             _put_l1_written(cache_key, serialized_data, l1_until, twin=_twin_key(call_args, call_kwargs), epoch=epoch)
             if stored:
                 _track_and_record(cache_key)
