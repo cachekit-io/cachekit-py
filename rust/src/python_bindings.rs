@@ -156,7 +156,8 @@ pub fn check_msgpack_structure_py(
 
 /// Decode one untrusted MessagePack document as StandardSerializer reads it, under the bounds
 /// `check_msgpack_structure` enforces, in one pass (`crate::msgpack_decode`). `object_hook` runs
-/// only on maps holding a `__datetime__`, `__date__` or `__time__` str key. `data` goes through
+/// only on maps holding a `__datetime__`, `__date__` or `__time__` str key, and not on one in the exact
+/// bytes cachekit writes, which the decode revives itself. `data` goes through
 /// the strict `bytes_view`, so a `memoryview` of any format but `B`/`c` raises BufferError where
 /// `unpackb_bounded` accepts it: callers pass `bytes`, or normalise with `immutable_buffer` first.
 #[pyfunction]
@@ -172,8 +173,8 @@ pub fn unpackb_standard_py(
 }
 
 /// `unpackb_standard` for AutoSerializer: `object_hook` runs only on maps holding a `__datetime__`,
-/// `__date__`, `__time__`, `__uuid__`, `__tuple__`, `__set__` or `__ndarray__` str key. `data` as for
-/// `unpackb_standard`.
+/// `__date__`, `__time__`, `__uuid__`, `__tuple__`, `__set__` or `__ndarray__` str key, less the temporal
+/// maps `unpackb_standard` revives itself. `data` as for `unpackb_standard`.
 #[pyfunction]
 #[pyo3(name = "unpackb_auto")]
 pub fn unpackb_auto_py(
@@ -188,8 +189,8 @@ pub fn unpackb_auto_py(
 
 /// Decode one untrusted interop value document under the same bounds, in one pass. Map keys may be
 /// of any type (IOP-18): a map holding a key neither `str` nor `bytes` is made by
-/// `object_pairs_hook` from its `(key, value)` pairs; any other by this decode, then `object_hook`
-/// if it holds a `__datetime__`, `__date__` or `__time__` str key. `data` as for `unpackb_standard`.
+/// `object_pairs_hook` from its `(key, value)` pairs; any other by this decode, which runs
+/// `object_hook` on the maps `unpackb_standard` does. `data` as for `unpackb_standard`.
 #[pyfunction]
 #[pyo3(name = "unpackb_interop")]
 pub fn unpackb_interop_py(

@@ -161,7 +161,9 @@ def _standard_object_hook(obj: Any) -> Any:
         Restored Python object or original obj if not a datetime marker
     """
     # The Rust decode (unpackb_standard) calls this only for a map holding a marker key: any other map
-    # it would return unchanged, as each marker test reads its key with .get(). Every marker has exactly
+    # it would return unchanged, as each marker test reads its key with .get(). A map in the exact bytes
+    # _standard_default's markers pack to, it revives itself, with the same fromisoformat: change what a
+    # valid marker decodes to here and in rust/src/msgpack_decode.rs (temporal) alike. Every marker has exactly
     # two keys (sentinel and value, as _standard_default writes them), so a look-alike map with more
     # comes back unchanged. AutoSerializer's hook must not copy it: its set and ndarray markers have 3 and 4 keys.
     if isinstance(obj, dict) and len(obj) == 2:

@@ -474,7 +474,9 @@ def _revive_sentinels(obj: dict[Any, Any]) -> Any:
 
     The Rust decode (unpackb_interop) calls this only for a map holding one of the str keys tested below, as
     each test reads its key with .get(); _build_map calls it for the maps it builds. A new sentinel key here
-    needs adding to TEMPORAL_MARKERS in rust/src/msgpack_decode.rs, or its maps decode as plain dicts.
+    needs adding to TEMPORAL_MARKERS in rust/src/msgpack_decode.rs, or its maps decode as plain dicts. A map in
+    the exact bytes encode_interop_value writes for a temporal, the Rust decode revives itself, with the same
+    fromisoformat: change what a valid one decodes to here and there (temporal) alike.
     """
     if obj.get("__datetime__") is True and isinstance(obj.get("value"), str):
         return datetime.fromisoformat(obj["value"])

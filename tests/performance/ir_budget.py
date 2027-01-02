@@ -105,6 +105,7 @@ PATHS = (
     "l2_hit_async_metrics",
     "serializer_default",
     "serializer_default_records",
+    "serializer_default_datetimes",
     "serializer_auto",
     "serializer_orjson",
     "serializer_arrow",

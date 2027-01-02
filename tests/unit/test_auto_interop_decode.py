@@ -490,9 +490,12 @@ def test_interop_hooks_run_only_where_the_reference_needed_them() -> None:
         built.append(list(pairs))
         return interop._build_map(pairs)
 
-    sentinel = {"__date__": True, "value": "2024-01-15"}
+    sentinel = {"__date__": True, "value": "2024-01-15"}  # the decode revives it itself (test_temporal_decode.py)
+    wider = {**sentinel, "note": 1}  # revived by _revive_sentinels alone: it is not a map the writer emits
     doc = _map(
         [
+            (_packed("wider"), _packed(wider)),
+            (_packed("int keyed, wider"), _repeat_map([(1, wider)])),
             (_packed("plain"), _packed({"a": 1, b"b": 2})),
             (_packed("dated"), _packed(sentinel)),
             (_packed("auto marker"), _packed({"__tuple__": True, "value": [1]})),
@@ -508,9 +511,9 @@ def test_interop_hooks_run_only_where_the_reference_needed_them() -> None:
 
     expected = unpackb_bounded(doc, raw=False, strict_map_key=False, object_pairs_hook=reference_build)
     assert unpackb_interop(doc, MSGPACK_MAX_NESTING, revive, build) == expected
-    assert revived == [sentinel, sentinel]  # the top-level dated value, and the one inside the int-keyed map
+    assert revived == [wider, wider]  # the top-level one, and the one inside the int-keyed map
     assert built == [p for p in reference_pairs if any(type(k) not in (str, bytes) for k, _ in p)]
-    assert len(built) == 2
+    assert len(built) == 3
 
 
 def test_a_hash_flood_is_refused_before_a_key_is_hashed(monkeypatch: pytest.MonkeyPatch) -> None:
