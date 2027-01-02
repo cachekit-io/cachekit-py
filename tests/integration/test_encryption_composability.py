@@ -8,12 +8,12 @@ import pytest
 
 from cachekit.serializers import AutoSerializer, EncryptionWrapper, SerializerProtocol, StandardSerializer
 
-# numpy, pandas, pyarrow and orjson come from the [data] and [json] extras, which an install of only
+# numpy, pandas, pyarrow and meteorjson come from the [data] and [json] extras, which an install of only
 # the test dependency group (the free-threaded lane) lacks: each test skips on the ones it needs.
 
 
 def _orjson_serializer() -> SerializerProtocol:
-    pytest.importorskip("orjson")
+    pytest.importorskip("meteorjson")
     from cachekit.serializers import OrjsonSerializer
 
     return OrjsonSerializer()

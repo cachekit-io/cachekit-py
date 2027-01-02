@@ -39,7 +39,7 @@ def test_gil_stays_disabled_after_importing_cachekit():
 # re-enable the GIL on their own.
 _DEFAULT_INSTALL_PROBE = """
 import json, sys
-for blocked in ("numpy", "pandas", "pyarrow", "orjson", *sys.argv[1:]):
+for blocked in ("numpy", "pandas", "pyarrow", "meteorjson", *sys.argv[1:]):
     sys.modules[blocked] = None
 import cachekit
 from cachekit.backends.redis import RedisBackend

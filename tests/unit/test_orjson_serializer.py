@@ -11,8 +11,8 @@ from uuid import UUID
 import pytest
 
 # OrjsonSerializer requires the [json] extra — absent e.g. in the free-threaded
-# CI lane until orjson ships free-threaded wheels.
-pytest.importorskip("orjson")
+# CI lane until meteorjson ships free-threaded wheels.
+pytest.importorskip("meteorjson")
 
 from cachekit.serializers import OrjsonSerializer  # noqa: E402
 from cachekit.serializers.base import SerializationError, SerializationFormat  # noqa: E402

@@ -16,7 +16,7 @@ import pytest
 # actually installed — requires the [data] + [json] extras, absent e.g. in the
 # free-threaded CI lane.
 pytest.importorskip("pyarrow")
-pytest.importorskip("orjson")
+pytest.importorskip("meteorjson")
 
 from cachekit.serializers import (  # noqa: E402
     SERIALIZER_REGISTRY,
@@ -178,15 +178,15 @@ class TestLazyOrjsonSerializerLoading:
         assert info["orjson"]["class"] == "OrjsonSerializer"
 
     def test_get_serializer_info_reports_orjson_unavailable(self, monkeypatch):
-        """When orjson is absent, get_serializer_info() labels it OrjsonSerializer/unavailable.
+        """When meteorjson is absent, get_serializer_info() labels it OrjsonSerializer/unavailable.
 
         Guards the generalized optional-dep branch — before it was hardcoded to
-        ArrowSerializer and would have mislabeled a missing orjson.
+        ArrowSerializer and would have mislabeled a missing meteorjson.
         """
         import cachekit.serializers as serializers_mod
 
         def _missing() -> type:
-            raise ImportError("orjson is not installed. OrjsonSerializer requires the [json] extra")
+            raise ImportError("meteorjson is not installed. OrjsonSerializer requires the [json] extra")
 
         monkeypatch.setattr(serializers_mod, "_get_orjson_serializer", _missing)
         # Bypass the factory cache so get_serializer re-resolves orjson and the
@@ -200,23 +200,25 @@ class TestLazyOrjsonSerializerLoading:
 
 
 class TestOrjsonIsOptional:
-    """orjson is an optional dependency (the [json] extra): it must not be pulled
+    """meteorjson is an optional dependency (the [json] extra): it must not be pulled
     eagerly, and when absent it must yield a helpful install error while the rest of
     cachekit keeps working. Verified in fresh subprocesses because sys.modules is
-    shared across the test session (orjson is installed in the dev environment).
+    shared across the test session (meteorjson is installed in the dev environment).
     """
 
-    def test_import_cachekit_does_not_pull_orjson(self):
-        """Importing cachekit must NOT eagerly import orjson (the optionality regression guard)."""
-        code = "import cachekit, sys; assert 'orjson' not in sys.modules, 'orjson was imported eagerly'"
+    def test_import_cachekit_does_not_pull_meteorjson(self):
+        """Importing cachekit must NOT eagerly import meteorjson (the optionality regression guard)."""
+        code = "import cachekit, sys; assert 'meteorjson' not in sys.modules, 'meteorjson was imported eagerly'"
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)  # noqa: S603 (trusted: sys.executable + literal code)
         assert result.returncode == 0, result.stderr
 
-    def test_orjson_absent_raises_helpful_error(self):
-        """Without orjson, cachekit + the default serializer still work, and requesting
+    def test_meteorjson_absent_raises_helpful_error(self):
+        """Without meteorjson, cachekit + the default serializer still work, and requesting
         the orjson serializer raises a helpful, actionable [json]-extra ImportError."""
         code = (
-            'import sys; sys.modules["orjson"] = None\n'
+            'import sys, types; sys.modules["meteorjson"] = None\n'
+            # An installed orjson must not be picked up in its place.
+            'sys.modules["orjson"] = types.SimpleNamespace(OPT_SORT_KEYS=32)\n'
             "import cachekit\n"
             "from cachekit.serializers import get_serializer\n"
             'assert type(get_serializer("default")).__name__ == "StandardSerializer"\n'
@@ -224,7 +226,7 @@ class TestOrjsonIsOptional:
             '    get_serializer("orjson")\n'
             '    raise SystemExit("expected ImportError")\n'
             "except ImportError as e:\n"
-            '    assert "[json] extra" in str(e), str(e)\n'
+            "    assert \"pip install 'cachekit[json]'\" in str(e), str(e)\n"
         )
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)  # noqa: S603 (trusted: sys.executable + literal code)
         assert result.returncode == 0, result.stderr

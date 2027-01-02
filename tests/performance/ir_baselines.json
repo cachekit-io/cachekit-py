@@ -24,7 +24,7 @@
         "serializer_default": 46087,
         "serializer_default_records": 1000277,
         "serializer_encrypted": 87357,
-        "serializer_orjson": 22177
+        "serializer_orjson": 23480
       },
       "python": "3.12.12"
     },
@@ -52,7 +52,7 @@
         "serializer_default": 46495,
         "serializer_default_records": 984853,
         "serializer_encrypted": 88750,
-        "serializer_orjson": 22514
+        "serializer_orjson": 24321
       },
       "python": "3.14.3"
     }

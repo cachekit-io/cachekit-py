@@ -9,7 +9,7 @@ Free-threaded comparison is interpreter-driven, not code-driven: run this same s
 under a free-threaded interpreter and compare the efficiency column. The core
 StandardSerializer path (msgpack + Rust ByteStorage) now runs free-threaded. numpy, pandas
 and pyarrow publish cp314t wheels (pandas 2.x re-enables the GIL on import; see
-docs/free-threading.md); orjson ships none, so the orjson comparison remains unavailable.
+docs/free-threading.md); meteorjson ships none, so the JSON comparison remains unavailable.
 Run this script under a free-threaded interpreter to see the no-GIL numbers for the core path.
 
 Run:  uv run python tests/performance/gil_benchmark.py
@@ -86,7 +86,7 @@ def main() -> None:
         print("\n  No-GIL arm: run this under a free-threaded interpreter to compare the")
         print("  efficiency column. The core StandardSerializer path now runs free-threaded;")
         print("  numpy / pandas / pyarrow publish cp314t wheels (pandas 2.x re-enables the GIL")
-        print("  on import); orjson ships none, so the orjson comparison remains unavailable.")
+        print("  on import); meteorjson ships none, so the JSON comparison remains unavailable.")
 
 
 if __name__ == "__main__":

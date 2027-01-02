@@ -28,7 +28,7 @@ import pytest
 np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
 pa = pytest.importorskip("pyarrow")
-pytest.importorskip("orjson")
+pytest.importorskip("meteorjson")
 
 from cachekit import cache, cache_handler, serializers  # noqa: E402
 from cachekit.backends.file import FileBackend  # noqa: E402

@@ -55,7 +55,7 @@ pytestmark = pytest.mark.unit
 
 MASTER_KEY = "a" * 64
 GUARD_ERROR_PREFIX = "Unpack failed: MessagePack document "  # only the structure bounds raise this
-_JSON_EXTRA = pytest.mark.skipif(importlib.util.find_spec("orjson") is None, reason="requires the [json] extra")
+_JSON_EXTRA = pytest.mark.skipif(importlib.util.find_spec("meteorjson") is None, reason="requires the [json] extra")
 
 
 def _param(*values: Any, name: str) -> Any:

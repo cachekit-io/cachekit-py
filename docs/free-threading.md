@@ -101,10 +101,10 @@ covered, plus what the free-threaded CI lane surfaced and sites added since:
    `_rust_serializer.abi3t.so` from maturin 1.15. The GIL 3.15 leg of the
    `test` job (push matrix only) builds and asserts abi3t the same way.
 
-   The `test` dependency group is the core test toolchain. orjson, numpy,
+   The `test` dependency group is the core test toolchain. meteorjson, numpy,
    pandas and pyarrow live only in the `dev` group and the `[data]`/`[json]`
    extras, so this lane does not install them and their tests skip via
-   `pytest.importorskip`: orjson publishes no free-threaded wheels, and the
+   `pytest.importorskip`: meteorjson publishes no free-threaded wheels, and the
    `[data]` extra is not exercised in this lane yet.
 2. Asserts the interpreter is a free-threaded build **and** that
    `sys._is_gil_enabled()` is still `False` after importing `cachekit`,
@@ -198,7 +198,7 @@ A post-merge benchmark run (commit `bda770bce822d9a6eff98e555c5f6fd92e509a9c`, C
 - **Threaded throughput confirmed.** no-GIL reaches 2.57x one→four-thread scaling (64.2% efficiency) and is 2.63x faster than the GIL arm at four threads.
 - **Single-thread cost confirmed.** no-GIL is 12.6% slower at the single-thread median; however, the ranges overlap (GIL max 3.3807 vs no-GIL min 2.7822).
 
-**Cross-library comparison:** The benchmark measures cachekit operations only. Cross-library throughput (orjson, numpy, pandas, pyarrow) was not run. It waits on orjson, which does not publish free-threaded (`cp314t`) wheels as of 2026-09-29; cross-stack performance will be measured once it does.
+**Cross-library comparison:** The benchmark measures cachekit operations only. Cross-library throughput (meteorjson, numpy, pandas, pyarrow) was not run. It waits on meteorjson, which does not publish free-threaded (`cp314t`) wheels as of 2027-01-02; cross-stack performance will be measured once it does.
 
 ### Decorated-call scaling
 
@@ -331,11 +331,11 @@ points during a load spike, so runs were added until none did, and no point
 was excluded. The added 60 runs per arm pass on their own: abi3t ÷
 per-version upper bound at most 1.046, A/A at most 1.035.
 
-**Dependencies on 3.15t (PyPI, 2026-10-25):** every runtime dependency ships a
+**Dependencies on 3.15t (PyPI, 2026-10-25; meteorjson 2027-01-02):** every runtime dependency ships a
 `cp315t` wheel (hiredis 3.5.0, pydantic-core, msgpack, xxhash, blake3). psutil,
 which has none, was dropped from the runtime dependencies: cachekit never
-imported it. Of the optional extras, orjson 3.13.0 (`[json]`) has no `cp315t`
-wheel and builds from source; numpy 2.5.4, pandas 3.1.0 and pyarrow 26.0.0
+imported it. Of the optional extras, meteorjson 3.13.0 (`[json]`) has no
+free-threaded wheel, and its build script rejects free-threaded interpreters; numpy 2.5.4, pandas 3.1.0 and pyarrow 26.0.0
 (`[data]`) all ship them.
 
 ## Deferred: declared support + free-threaded wheels
@@ -343,9 +343,9 @@ wheel and builds from source; numpy 2.5.4, pandas 3.1.0 and pyarrow 26.0.0
 Publishing `cp314t` wheels and declaring official free-threaded support (the
 `Programming Language :: Python :: Free Threading` classifier, which would
 also claim 3.14t) is **explicitly deferred** until the
-dependency chain allows it. Blocking as of 2026-09-29:
+dependency chain allows it. Blocking as of 2026-09-29 (meteorjson: 2027-01-02):
 
-- **orjson** — no free-threaded wheels through 3.12.0, and its build script
+- **meteorjson** — no free-threaded wheels in 3.13.0, and its build script
   rejects free-threaded interpreters ("does not support free-threaded
   Python"). Optional `[json]` extra, but a support declaration that breaks
   the moment a user adds `cachekit[json]` is not a declaration worth making.
