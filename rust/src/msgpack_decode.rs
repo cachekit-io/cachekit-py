@@ -488,8 +488,9 @@ impl<'a, 'py> Decoder<'a, 'py> {
             return Err(Fail::Bound);
         }
         // Here, not as an arm of `decode`'s match: there it cost every other document up to 2% more
-        // instructions. The first byte of each `TEMPORAL_FORMS` prefix spares other maps the call.
-        if is_map && n == 2 && matches!(self.data.get(self.pos), Some(0xa8 | 0xac)) {
+        // instructions. 0x82: no writer emits the map16 or map32 header that also reads as `n == 2`. The
+        // byte after it, the first of each `TEMPORAL_FORMS` prefix, spares other maps the call.
+        if is_map && n == 2 && matches!(self.data[self.pos - 1..], [0x82, 0xa8 | 0xac, ..]) {
             if let Some(made) = self.temporal()? {
                 return Ok(Some(made));
             }

@@ -160,11 +160,25 @@ def test_every_look_alike_reads_as_the_hook_reads_it(assert_same: Callable[[byte
         assert_same(b"\x91" + doc)
 
 
+@pytest.mark.parametrize("header", [b"\xde\x00\x02", b"\xdf\x00\x00\x00\x02"], ids=["map16", "map32"])
+def test_a_form_no_writer_emits_goes_to_the_hook(header: bytes) -> None:
+    seen: list[object] = []
+    doc = header + b"\xa8__date__\xc3\xa5value\xaa" + _TEXT
+    unpackb_standard(doc, MSGPACK_MAX_NESTING, seen.append)
+    unpackb_auto(doc, MSGPACK_MAX_NESTING, seen.append)
+    unpackb_interop(doc, MSGPACK_MAX_NESTING, seen.append, seen.append)
+    assert seen == [{"__date__": True, "value": "2024-01-15"}] * 3
+
+
 def test_the_bounds_hold_at_a_marker(assert_same: Callable[[bytes], Any]) -> None:
     """The decode checks a marker map's bounds once, where the walk checks each of its elements."""
     marker = b"\x82\xa8__date__\xc3\xa5value\xaa" + _TEXT
     nested = b"\x91" * (MSGPACK_MAX_NESTING - 1)
-    assert assert_same(nested + marker)[0] == "value"
+    for rust, _ in READERS.values():
+        value, depth = rust(nested + marker), 0
+        while isinstance(value, list):  # iteratively: repr and == recurse past the recursion limit
+            depth, value = depth + 1, value[0]
+        assert (depth, value) == (MSGPACK_MAX_NESTING - 1, date(2024, 1, 15))
     kind, error, message, _ = assert_same(nested + b"\x91" + marker)
     assert (kind, error) == ("raised", ValueError) and message.endswith(f"nests deeper than {MSGPACK_MAX_NESTING} levels")
     # An array claiming `owed` elements after the marker, with `left` bytes to back them.
