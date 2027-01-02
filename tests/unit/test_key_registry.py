@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 import pytest
 
-from cachekit import cache, hash_utils
+from cachekit import cache, hash_utils, l1_cache
 from cachekit.backends.errors import BackendError
 from cachekit.cache_handler import supports_key_tracking
 from cachekit.config.validation import ConfigurationError
@@ -943,6 +943,62 @@ class TestNamespaceExactStr:
         assert legacy_rid in backend.sets  # retried by the next drain
         writer(1)
         assert calls == [1, 1]  # the shared L1 copy was evicted, so it recomputed
+
+    @pytest.mark.parametrize("failing", ["primary", "legacy"])
+    @pytest.mark.parametrize("carried", [True, False])
+    def test_partly_failed_drain_evicts_the_keys_it_deleted(
+        self, caplog: pytest.LogCaptureFixture, failing: str, carried: bool
+    ) -> None:
+        """Another wrapper's shared-L1 copy of a key a failed drain deleted goes too, and before the fallback's
+        L2 deletes. An error that does not carry the keys, as from another implementation, is handled without them."""
+        ns = f"partial_{failing}_{carried}"
+        l1_during_fallback: list[bool] = []
+
+        class FailsPartWay(TrackingBackend):
+            def drain_tracked(self, registry_id: str, local_keys: Any) -> set[str]:
+                if registry_id.startswith("ck:reg:legacy:") != (failing == "legacy"):
+                    return super().drain_tracked(registry_id, local_keys)
+                out = self.sets.pop(registry_id)
+                for key in out:
+                    del self.store[key]
+                if not carried:
+                    raise RuntimeError("drain failed")
+                error = BackendError("drain failed")
+                error._drained_keys = out
+                raise error
+
+            def delete(self, key: str) -> bool:
+                l1_during_fallback.append(l1_cache.get_l1_cache(ns).get(written)[0])
+                return super().delete(key)
+
+        backend = FailsPartWay()
+        calls: list[int] = []
+
+        def f(x: int) -> int:
+            calls.append(x)
+            return x
+
+        writer = cache(backend=backend, ttl=60, namespace=_LegacyFormat(ns))(f)
+        drainer = cache(backend=backend, ttl=60, namespace=_LegacyFormat(ns))(f)
+        writer(1)
+        ((rid, written),) = backend.track_calls
+        drainer(2)  # a key of its own, so the fallback has an L2 delete to make
+        backend.sets[rid] = {written}
+        if failing == "legacy":
+            backend.sets["ck:reg:legacy:" + rid.rsplit(":", 1)[1]] = backend.sets.pop(rid)
+
+        with caplog.at_level(logging.DEBUG):
+            drainer.invalidate_cache()
+
+        assert ("Legacy key registry drain failed" in caplog.text) == (failing == "legacy")
+        assert ("invalidating local keys only" in caplog.text) == (failing == "primary")
+        assert l1_during_fallback == ([not carried] if failing == "primary" else [])
+        assert written not in caplog.text
+        assert backend.store == {}
+        calls.clear()
+        writer(1)
+        drainer(2)
+        assert calls == ([1, 2] if carried else [2])
 
     @pytest.mark.parametrize(
         ("namespace", "interop", "legacy"),

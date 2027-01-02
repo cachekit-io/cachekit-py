@@ -415,7 +415,10 @@ class KeyTrackableBackend(Protocol):
 
         Raises:
             Exception: If any command fails. The caller then falls back to deleting
-                its local keys one by one.
+                its local keys one by one. Keys deleted before the failure may still be
+                in the caller's L1. Reporting them is optional: cachekit's Redis backend
+                does so through a private attribute of its error, outside this protocol.
+                Without a report, other wrappers' L1 copies last until their L1 TTL.
         """
         ...
 

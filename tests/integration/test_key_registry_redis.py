@@ -275,6 +275,46 @@ class TestDecoratorOnRedis:
         assert calls == 2
         assert _cache_keys(client, "default") == set()
 
+    @pytest.mark.parametrize(("shape", "recomputed"), [("script", 2), ("straggler", 3)])
+    def test_partly_failed_drain_evicts_other_wrappers_l1(
+        self, client: redis.Redis, monkeypatch: pytest.MonkeyPatch, shape: str, recomputed: int
+    ) -> None:
+        """A drain fails after its first script call (of 2 keys), or in the straggler UNLINK after every
+        script call: another wrapper recomputes each key the drain deleted, and only those."""
+        calls: list[int] = []
+
+        def f(x: int) -> int:
+            calls.append(x)
+            return x
+
+        ns = f"key_registry_partial_{shape}"
+        drain_backend = PerRequestRedisBackend(client, "default")
+        writer = cache(backend=PerRequestRedisBackend(client, "default"), ttl=300, namespace=ns)(f)
+        drainer = cache(backend=drain_backend, ttl=300, namespace=ns)(f)
+        drainer(9)
+        for reg in _registry_sets(client):
+            client.delete(reg)  # the drainer's own key is a straggler
+        for x in range(3):
+            writer(x)
+
+        def lost(*args: object, **kwargs: object) -> None:
+            raise redis.ConnectionError("lost")
+
+        monkeypatch.setattr(provider_module, "_DRAIN_CHUNK", 2)
+        if shape == "script":
+            real_script = client.register_script(provider_module._DRAIN_SCRIPT)
+            steps = iter([real_script, lost])
+            monkeypatch.setattr(drain_backend, "_drain_script", lambda **kwargs: next(steps)(**kwargs))
+        else:
+            monkeypatch.setattr(client, "unlink", lost)
+        drainer.invalidate_cache()
+        assert len(_cache_keys(client, "default")) == 3 - recomputed
+
+        calls.clear()
+        for x in range(3):
+            writer(x)
+        assert len(calls) == recomputed
+
     def test_writes_between_drain_rounds_are_popped_or_left_tracked(
         self, client: redis.Redis, monkeypatch: pytest.MonkeyPatch
     ) -> None:
