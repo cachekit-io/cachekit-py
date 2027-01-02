@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.27.0](https://github.com/cachekit-io/cachekit-py/compare/v0.26.0...v0.27.0) (2026-12-06)
+
+
+### Features
+
+* **backends:** native Google Cloud Storage backend (LAB-13743) ([#730](https://github.com/cachekit-io/cachekit-py/issues/730)) ([caae061](https://github.com/cachekit-io/cachekit-py/commit/caae0614a997051bf034fac1a4084522dbc8b4e4))
+* **backends:** native S3 backend (LAB-14013) ([#731](https://github.com/cachekit-io/cachekit-py/issues/731)) ([65a390c](https://github.com/cachekit-io/cachekit-py/commit/65a390c73d40469c357ab2e4653c0bb00888cc68))
+
+
+### Bug Fixes
+
+* **deps:** raise the filelock floor to 4.3.0 (LAB-14189) ([#734](https://github.com/cachekit-io/cachekit-py/issues/734)) ([49bd0f9](https://github.com/cachekit-io/cachekit-py/commit/49bd0f95180344c62c533197214acc586628fc5c))
+* **perf:** keep the instruction gate's workload directory off sys.path (LAB-12430) ([#727](https://github.com/cachekit-io/cachekit-py/issues/727)) ([af03ace](https://github.com/cachekit-io/cachekit-py/commit/af03ace489d03f0a76392776b7a58bd894b1625b))
+
+
+### Performance Improvements
+
+* **ir:** budget a 1 KiB ByteStorage store, and name estimate_compression's thread table (LAB-12169) ([#724](https://github.com/cachekit-io/cachekit-py/issues/724)) ([4e223d1](https://github.com/cachekit-io/cachekit-py/commit/4e223d1e2d3aa705e2da957da27c5b935b59ffbb))
+* **serializers:** read StandardSerializer envelopes through ByteStorage.retrieve_data (LAB-12131) ([#725](https://github.com/cachekit-io/cachekit-py/issues/725)) ([2647733](https://github.com/cachekit-io/cachekit-py/commit/2647733a307d2f8f7f63dfa093b17710c3996e6f))
+
 ## [0.26.0](https://github.com/cachekit-io/cachekit-py/compare/v0.25.1...v0.26.0) (2026-11-08)
 
 
