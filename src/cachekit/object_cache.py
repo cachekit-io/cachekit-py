@@ -13,6 +13,7 @@ import os
 import random
 import sys
 import threading
+import time
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterable
@@ -30,6 +31,14 @@ _JITTER_LOW, _JITTER_HIGH = 0.9, 1.1
 # a compaction runs (_ObjectCacheState.compact_step). Each costs about a dict lookup and a heap push,
 # so this bounds what compaction adds to one lock hold, about 15µs at 100k entries, whatever the cache's size.
 _COMPACT_BATCH = 16
+
+# Due deadlines a store pops at a time. Once one such batch has made room, later stores remove the rest.
+_EXPIRE_BATCH = 128
+# Records a store or refresh looks at per lock hold to make room (ObjectCache._evict): due deadlines popped, and
+# recency records dropped or re-filed. Past that it gives up the lock and the GIL and goes on in another hold.
+# A smaller batch frees the lock sooner but yields more often, and while another thread is busy each yield costs
+# a GIL switch interval (5 ms): at 1,024 a store that looks at every record took 2 to 4 times as long.
+_ROOM_BATCH = 8192
 
 # Invalidation epoch stripes, here and in the decorator's backed mode: a power of two. An invalidation of
 # one key also drops the overlapping fills of the other keys in its stripe, about one in this many.
@@ -316,8 +325,10 @@ class _ObjectCacheState:
                 self.filed.appendleft(record)
         self.compacting = bool(old_expiry or old_refiled or old_filed)
 
-    def remove_expired(self, now: float) -> None:
-        """Remove every entry whose deadline has passed; call with lock held.
+    def remove_expired(self, now: float) -> bool:
+        """Pop at most _EXPIRE_BATCH due heap tuples, removing their live entries; call with lock held.
+
+        Returns whether none is left: False means due tuples, and so expired entries, may remain.
 
         Pops heap tuples only while the earliest deadline is due, so when nothing has expired it
         returns after one comparison per heap: the live one and, while a compaction runs, the detached
@@ -329,12 +340,12 @@ class _ObjectCacheState:
         live one, or starts a compaction that swaps them.
         """
         store = self.store
-        while True:
+        for _ in range(_EXPIRE_BATCH):
             heap = self.expiry
             if not heap or heap[0][0] > now:
                 heap = self.old_expiry
                 if not heap or heap[0][0] > now:
-                    return
+                    return True
             deadline = heapq.heappop(heap)
             key = deadline[1]
             entry = store.get(key)
@@ -343,24 +354,34 @@ class _ObjectCacheState:
                 # Free it here, not when the next lookup rebinds the name: its value's finalizer may store
                 # into this cache, and must not replace a key between that lookup and its deadline check.
                 entry = None
+        return False
 
-    def evict_lru(self) -> None:
-        """Remove the least recently used entry; call with lock held and at least one entry stored.
+    def evict_lru(self, batch: int, began: float) -> int:
+        """Remove the least recently used entry, or look at batch records on the way to it; call with lock held.
+
+        Returns how much of the batch is left: 0 means it ran out, and the entry may still be stored.
+        At least one entry must be stored, and batch must be positive.
 
         Without a memo that is the store's first entry. With one it is the entry of the oldest
         current recency record, the older of the first filed and the first re-filed, the detached
         lists included while a compaction runs: O(1) per record popped from `filed`, O(log n) per
-        record re-filed or popped from `refiled`. Without concurrent lock-free hits each live record
-        is re-filed at most once per call, as its entry's use time holds still. Such hits can move it
-        while this runs, so after as many re-files as there are entries the oldest record's entry
-        goes, re-filed or not: hits that race an eviction have no order to keep, and the eviction ends.
+        record re-filed or popped from `refiled`. Each record dropped or re-filed takes one from the
+        batch, and a later call goes on from there: nothing is looked at twice, as a re-filed record is
+        current until its entry is used again.
+
+        Exact LRU needs all those looks here: a use stamps only its entry, and no list learns of it. So
+        when every entry was used since its record was filed, the oldest use is known only once each
+        record was looked at, and one caller pays for that, though never in one lock hold.
+
+        began is the clock when the caller set out to make room. Lock-free hits can move entries while it
+        does, so a record filed or re-filed at began or later is not re-filed again: every entry was then
+        used since, uses that race an eviction have no order to keep, and the eviction ends.
         """
         if self.memo is None:
             self.remove(next(iter(self.store)))
-            return
+            return batch
         store = self.store
-        refiles = len(store)
-        while store:
+        while store and batch:
             # Read the lists afresh on every pass: an allocation here can collect a cycle whose finalizer
             # stores into this cache, and that store's compaction swaps the lists or drains them.
             filed, refiled, old_refiled = self.filed, self.refiled, self.old_refiled
@@ -372,17 +393,20 @@ class _ObjectCacheState:
                 used_at, generation, key = queue.popleft()
             entry = store.get(key)
             if entry is None or entry.generation != generation:
+                batch -= 1
                 continue  # a removed or replaced entry's record
             last_used = _used_at(entry)
             if store.get(key) is not entry:
+                batch -= 1
                 continue  # a finalizer removed or replaced it meanwhile: its record is dead
-            if last_used > used_at and refiles:
-                refiles -= 1
+            if last_used > used_at and used_at < began:
+                batch -= 1
                 record = (last_used, generation, key)  # built first: the list is read after the allocation
                 heapq.heappush(self.refiled, record)  # used since it was filed
                 continue
             self.remove(key)
-            return
+            return batch
+        return batch
 
     def kill_all(self) -> None:
         """End every entry's lock-free hits: forget every stored entry, then clear the memo; call with lock held.
@@ -419,8 +443,12 @@ class ObjectCache:
     record and, with a memo, 80 to 100 for the recency record (a tuple, its slot,
     and the time it was re-filed at), plus the records of removed or replaced
     entries. Once those outnumber the live ones, a compaction drops them, a
-    few records per put until it is done, so no put holds the lock for a pass
-    over the cache.
+    few records per put until it is done. Making room works in batches too: a put
+    that finds more records to look at than one batch gives up the lock between
+    them, so no hold grows with the number of stale records. The put itself still
+    pays for every stale record ahead of the entry it evicts: in a cache with a
+    memo, one per entry read since its record was filed, as a read only stamps
+    its entry; in any cache, one per replaced or removed entry's passed deadline.
 
     Bounds (at least one required):
     - max_entries: entry-count bound (default 256, pass None to disable)
@@ -768,8 +796,14 @@ class ObjectCache:
                 s.store.move_to_end(key)
             s.push(key, entry, new=False)  # the old deadline's record is now dead
             # New value may be larger — restore the byte bound by evicting LRU others
-            self._evict(s, extra_bytes=0, need_slot=False)
-            return True
+            began = self._evict(s, 0, False)
+        # The refresh has landed: until the bound is restored the cache is over it by at most this value.
+        while began is not None:
+            time.sleep(0)  # gives up the GIL, so a thread waiting for the lock takes it first
+            s = self._state  # afresh: a fork between two holds may have replaced it, its lock held for good
+            with s.lock:
+                began = self._evict(s, 0, False, began)
+        return True
 
     def cancel_refresh(self, key: str, version: int) -> None:
         """Cancel a background refresh so a later call can retry it.
@@ -823,11 +857,16 @@ class ObjectCache:
         When a bound is exceeded:
         1. Expired entries are removed first, wherever they sit in LRU order.
            The expiry heap finds them, so no entry is scanned to look for them.
+           A store removes them a batch at a time until it has room, and later stores the rest.
         2. If still over, the least recently used fresh entries are evicted.
 
         A value whose estimated size exceeds the entire byte budget is never
         cached (any smaller stale entry under the same key is dropped so it
         stops being served).
+
+        A store that must look at many records to make room gives up the lock
+        between batches, so other threads can read and write the cache meanwhile.
+        An entry it replaces is gone from the first batch on.
 
         Args:
             key: Cache key.
@@ -845,39 +884,46 @@ class ObjectCache:
             raise ValueError(f"ttl must be a finite number >= 1, got {ttl!r}")
 
         size = _estimate_object_size(value) if self._max_size_bytes is not None else 0
-        s = self._state
         if self._max_size_bytes is not None and size > self._max_size_bytes:
+            s = self._state
             with s.lock:
                 if epoch is None or not self._epochs.moved_since(key, epoch):  # else the entry is newer than the value
                     s.remove(key)
             return
 
-        with s.lock:
-            if epoch is not None and self._epochs.moved_since(key, epoch):
-                return  # read before an invalidation that has returned since: storing it would undo that
-            # Replacing? Remove through remove() so byte accounting, any in-flight
-            # refresh marker and the memo stay consistent. The fresh generation
-            # below makes an older in-flight refresh unable to overwrite this newer value.
-            s.remove(key)
+        began: float | None = None
+        while True:
+            # Each hold binds the state and checks the epoch afresh: an invalidation between two holds drops
+            # the store, and a put of the same key between them is replaced, as if this one came after it.
+            s = self._state
+            with s.lock:
+                if epoch is not None and self._epochs.moved_since(key, epoch):
+                    return  # read before an invalidation that has returned since: storing it would undo that
+                # Replacing? Remove through remove() so byte accounting, any in-flight
+                # refresh marker and the memo stay consistent. The fresh generation
+                # below makes an older in-flight refresh unable to overwrite this newer value.
+                s.remove(key)
 
-            self._evict(s, extra_bytes=size, need_slot=True)
-
-            now = _monotonic()
-            self._generation += 1
-            entry = _Entry(
-                value=value,
-                expires_at=now + ttl,
-                cached_at=now,
-                used_at=now,
-                size_bytes=size,
-                generation=self._generation,
-                hit=None if s.memo is None else HitEntry(value, now + ttl * self._fresh_ratio, now),
-            )
-            s.store[key] = entry
-            s.size_bytes += size
-            s.push(key, entry)
-            if memo_key is not None:
-                self._memoise(s, entry, memo_key)
+                began = self._evict(s, size, True, began)
+                if began is None:
+                    now = _monotonic()
+                    self._generation += 1
+                    entry = _Entry(
+                        value=value,
+                        expires_at=now + ttl,
+                        cached_at=now,
+                        used_at=now,
+                        size_bytes=size,
+                        generation=self._generation,
+                        hit=None if s.memo is None else HitEntry(value, now + ttl * self._fresh_ratio, now),
+                    )
+                    s.store[key] = entry
+                    s.size_bytes += size
+                    s.push(key, entry)
+                    if memo_key is not None:
+                        self._memoise(s, entry, memo_key)
+                    return
+            time.sleep(0)  # gives up the GIL, so a thread waiting for the lock takes it first
 
     def delete(self, key: str) -> bool:
         """Remove a single entry from the cache.
@@ -999,21 +1045,26 @@ class ObjectCache:
         if self._state is not s:
             cast("HitMemo", s.memo).forget(hit)
 
-    def _evict(self, s: _ObjectCacheState, extra_bytes: int, need_slot: bool) -> None:
-        """Evict entries until both bounds accommodate the pending write.
+    def _evict(self, s: _ObjectCacheState, extra_bytes: int, need_slot: bool, began: float | None = None) -> float | None:
+        """Evict entries until both bounds accommodate the pending write, or a batch of records is used up.
 
-        Must be called with s.lock held.
+        Must be called with s.lock held. Returns None once both bounds accommodate the write. Otherwise
+        the caller releases the lock and calls again with what this returned, the clock when the first
+        call began: one call looks at no more than about _ROOM_BATCH records on the way to what it removes.
 
         Strategy:
-        1. If any bound is exceeded, remove all expired entries first, popping them off the
-           expiry heap: one comparison when none has expired, never a scan of the store.
-        2. While still over a bound, evict the least recently used fresh entry (evict_lru).
+        1. If any bound is exceeded, remove expired entries first, a batch at a time until there is
+           room, popping them off the expiry heap: one comparison when none has expired, never a scan
+           of the store.
+        2. While still over a bound, evict the least recently used fresh entry (evict_lru), but only
+           once no expired entry is left.
 
         Args:
             s: The state the caller bound and holds the lock of.
             extra_bytes: Estimated size of the value about to be stored.
             need_slot: Whether the pending write adds a new entry (entry-count
                 bound only applies then).
+            began: What the previous call returned, or None on the first (see evict_lru).
         """
 
         def over_bounds() -> bool:
@@ -1022,13 +1073,25 @@ class ObjectCache:
             return over_entries or over_bytes
 
         if not over_bounds():
-            return
+            return None
 
-        s.remove_expired(_monotonic())
+        now: float = _monotonic()
+        if began is None:
+            began = now
+        batch = _ROOM_BATCH
+        while not s.remove_expired(now):
+            if not over_bounds():
+                return None  # later stores remove the rest
+            batch -= _EXPIRE_BATCH
+            if batch <= 0:
+                return began
 
         # Still over a bound — evict the least-recently-used fresh entries
         while s.store and over_bounds():
-            s.evict_lru()
+            if not batch:
+                return began
+            batch = s.evict_lru(batch, began)
+        return None
 
     def _reset_after_fork(self) -> None:
         """Retire what the parent's threads left in this cache; call only from _reset_caches_after_fork.
