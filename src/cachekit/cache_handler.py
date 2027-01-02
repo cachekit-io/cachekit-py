@@ -273,8 +273,8 @@ class FillLockBackend(Protocol):
 
     Contract: the backend's read (``get_with_freshness`` if it has one, else ``get``) raises on a
     failed read and returns None only for an absent entry. An uncontended grant after a None read
-    skips the post-lock re-read (see ``L2MissProbe``); a read that hid a failure as None would lose
-    its only retry.
+    skips the post-lock re-read (see ``L2MissProbe``); a read that hid a failure as None would have
+    the call go on to take the lock and write to a backend that just failed.
     """
 
     def acquire_fill_lock(
@@ -768,8 +768,8 @@ class L2MissProbe:
     ``clean_miss`` is set only where the backend's own read returned None: its freshness read
     (CachekitIO), or ``get`` on a backend without one (Redis). Every backend with
     ``acquire_fill_lock`` raises on a failed read rather than returning None. Any other read leaves
-    it False, which costs only a re-read. A read that failed is reported to the caller as a miss too, but leaves it
-    False, so anything other than a confirmed miss reads as "not known to be absent".
+    it False, which costs only a re-read: an entry that did not decode, or whose tenant did not resolve,
+    reads as a miss to the caller too.
     """
 
     __slots__ = ("clean_miss",)
@@ -783,11 +783,10 @@ _l2_miss_probe: contextvars.ContextVar[L2MissProbe | None] = contextvars.Context
 
 @contextlib.contextmanager
 def probe_l2_miss(probe: L2MissProbe) -> Iterator[None]:
-    """Scope an async L2 read so ``probe`` tells a clean miss from a swallowed read failure.
+    """Scope an async L2 read so ``probe`` tells a clean miss from an entry that could not be used.
 
-    The read paths report both as None; the decorator's miss path needs the difference, because
-    after a failed read the entry may still be live and the post-lock double-check is its only
-    retry.
+    The read paths report both as None. The decorator skips the post-lock double-check only after a
+    clean miss. A failed backend read gets there in neither form: it ends the call's backend requests.
     """
     token = _l2_miss_probe.set(probe)
     try:
@@ -2752,11 +2751,12 @@ class StandardCacheHandler:
             # Callers hold the error in a frame its traceback runs through: a reference cycle, which would
             # keep the payload in those frames until the cyclic GC runs. It is logged without a traceback.
             link: BaseException | None = error
-            for _ in range(8):  # the error and its causes; bounded, as a chain can be made to loop
+            # Causes only: __context__ also reaches an exception the caller is handling, which is theirs.
+            for _ in range(8):  # bounded, as a chain can be made to loop
                 if link is None:
                     break
                 link.__traceback__ = None
-                link = link.__cause__ or link.__context__
+                link = link.__cause__
             raise BackendCallError(error)
         return result
 

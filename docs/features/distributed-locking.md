@@ -406,8 +406,8 @@ The decorator wrapper calls it with `timeout=30.0` (lock self-expiry) and
 ```python
 @cache(ttl=300)  # Both enabled
 async def operation(x):
-    # L2 backend down: lock acquisition fails too (the lock lives in L2),
-    # so callers on the event loop running the key's call share it without the
+    # L2 backend down: the failed read ends the call's backend requests, so the
+    # lock is never asked for, and callers on the event loop running the key's call share it without the
     # lock, a caller on another thread's loop runs its own (see In-Process
     # Single-Flight above), and the function keeps serving. Locking resumes
     # when the backend recovers.

@@ -24,6 +24,21 @@ def is_pool_exhausted(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and str(exc).startswith("Too many objects")
 
 
+def is_value_too_large(exc: BaseException) -> bool:
+    """Whether exc is the server refusing a value over its item size limit (``-I``, 1 MB by default).
+
+    >>> from pymemcache.exceptions import MemcacheServerError
+    >>> is_value_too_large(MemcacheServerError(b"object too large for cache"))
+    True
+    >>> is_value_too_large(MemcacheServerError(b"out of memory storing object"))
+    False
+    """
+    from pymemcache.exceptions import MemcacheServerError
+
+    reply = exc.args[0] if isinstance(exc, MemcacheServerError) and exc.args else b""
+    return reply in (b"object too large for cache", "object too large for cache")
+
+
 def classify_memcached_error(
     exc: Exception,
     operation: str | None = None,
@@ -70,6 +85,17 @@ def classify_memcached_error(
         return BackendError(
             message=f"Memcached timeout during {operation}: {type(exc).__name__}",
             error_type=BackendErrorType.TIMEOUT,
+            original_exception=exc,
+            operation=operation,
+            key=key,
+        )
+
+    # Permanent — the server refused an oversized value: it is healthy, and the value never fits. A
+    # MemcacheServerError, so before the transient branch.
+    if is_value_too_large(exc):
+        return BackendError(
+            message=f"Memcached refused a value over its item size limit during {operation}",
+            error_type=BackendErrorType.PERMANENT,
             original_exception=exc,
             operation=operation,
             key=key,

@@ -46,7 +46,6 @@ from ..cache_handler import (
     supports_fill_lock,
     supports_key_tracking,
     supports_locking,
-    supports_streaming_write,
     supports_swr,
     supports_ttl_inspection,
     warn_ttl_refresh_unsupported,
@@ -2668,11 +2667,10 @@ def create_cache_wrapper(
     ) -> tuple[Any, bytes | None]:
         """The rest of a sync trip that makes no more backend requests: the breaker rejected the call, or
         its L2 read failed. Runs the function and fills L1. It holds no probe slot and records no breaker
-        outcome. A value the store path would stream to the backend stays out of L1 here as it does there."""
+        outcome. A value the store path would stream is buffered here: there is no backend to stream it to,
+        and L1 and the callers sharing the trip need its bytes. L1 refuses one too large for its budget."""
         _stats.record_miss()
         result = func(*args, **kwargs)
-        if _stale_ttl is None and serialization_handler.supports_streaming_write() and supports_streaming_write(_backend):  # type: ignore[arg-type]
-            return result, None
         return result, _fill_l1_only(cache_key, result, args, kwargs, twin_key, epoch)
 
     async def _miss_without_l2_async(
@@ -3335,9 +3333,8 @@ def create_cache_wrapper(
                             )
 
                     elif not (lock_uncontended and _l2_read.clean_miss):
-                        # Lock acquired after a wait, or after a failed primary read - double-check
-                        # cache: another request may have populated it while we waited, or the
-                        # entry may still be live. Skipped after a clean miss and an uncontended
+                        # Lock acquired after a wait, or after a primary read whose entry did not
+                        # decode - double-check cache: another request may have populated it. Skipped after a clean miss and an uncontended
                         # grant: this caller never waited behind another holder, so
                         # the read would almost always miss again, and be billed as one. A fill
                         # that completed between our read and our lock request is recomputed;

@@ -662,7 +662,7 @@ The library includes intelligent error classification to distinguish between tra
 
 ### Error Categories
 
-The tenant-scoped Redis backend (env auto-detection, `RedisBackendProvider`) wraps each redis-py exception in a `BackendError` whose `error_type` is a `BackendErrorType`; a `RedisBackend` you construct yourself reports every failure as `UNKNOWN`, except an exhausted connection pool. The checks run in this order, and the first one an exception matches sets its category. A class can therefore land in a different category from its parent: `AuthenticationError` subclasses `ConnectionError`, and `NoPermissionError`, `ReadOnlyError`, `ClusterDownError` and `TryAgainError` subclass `ResponseError`.
+Both Redis backends, the tenant-scoped one (env auto-detection, `RedisBackendProvider`) and a `RedisBackend` you construct yourself, wrap each redis-py exception in a `BackendError` whose `error_type` is a `BackendErrorType`. The checks run in this order, and the first one an exception matches sets its category. A class can therefore land in a different category from its parent: `AuthenticationError` subclasses `ConnectionError`, and `NoPermissionError`, `ReadOnlyError`, `ClusterDownError` and `TryAgainError` subclass `ResponseError`.
 
 1. **`AUTHENTICATION`**:
    - `redis.exceptions.AuthenticationError`, `redis.exceptions.NoPermissionError` - Wrong credentials or missing ACL permission
@@ -679,6 +679,7 @@ The tenant-scoped Redis backend (env auto-detection, `RedisBackendProvider`) wra
 4. **`PERMANENT`**:
    - `redis.exceptions.ResponseError`, `redis.exceptions.DataError`, `redis.exceptions.InvalidResponse` - Client input or configuration, command, or protocol errors
    - `redis.exceptions.LockError` - Lock acquisition failures
+   - `UnicodeError` - A key that cannot be encoded, such as one holding a lone surrogate
 
 5. **`UNKNOWN`**: any other exception
 

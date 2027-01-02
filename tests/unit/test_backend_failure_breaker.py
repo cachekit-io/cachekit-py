@@ -26,6 +26,7 @@ import fakeredis
 import pytest
 import redis
 import time_machine
+from pymemcache.exceptions import MemcacheServerError
 from pymemcache.pool import ObjectPool
 
 from cachekit import cache, invalidation
@@ -93,7 +94,9 @@ class _LockingBackend(_Backend):
     @asynccontextmanager
     async def acquire_lock(self, key: str, **_: Any) -> AsyncIterator[bool]:
         self.requests.append("lock")
-        yield True
+        yield self.grants
+
+    grants = True  # False: every wait for the lock times out
 
 
 class _SWRBackend(_Backend):
@@ -343,6 +346,16 @@ class TestRealLocalFailures:
         assert isinstance(error, LocalCapacityError)
         assert error.error_type is BackendErrorType.TRANSIENT
 
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    async def test_value_over_memcacheds_item_limit(self, request, is_async, live_breakers):
+        backend = _Backend()
+        backend.set_error = lambda: classify_memcached_error(MemcacheServerError(b"object too large for cache"), "set", "k")
+        fn, _ = _decorate(request, is_async, backend)
+        (breaker,) = live_breakers
+        for i in range(_THRESHOLD + 1):
+            await _call(fn, i)
+        assert (breaker.state, breaker.failure_count) == (CircuitState.CLOSED, 0)
+
     def test_a_server_out_of_clients_is_a_backend_failure(self):
         """Redis refusing a connection at its own maxclients is not this process's pool."""
         error = classify_redis_error(redis.ConnectionError("max number of clients reached"))
@@ -534,7 +547,8 @@ class TestRealBackends:
         assert breaker.state == (CircuitState.OPEN if make_error is _transient else CircuitState.CLOSED)
 
     async def test_streamed_write(self, request, tmp_path, is_async, live_breakers, monkeypatch):
-        """A sync Arrow write streams to the File backend. Neither it nor an OPEN breaker puts the value in L1."""
+        """A sync Arrow write streams to the File backend and stays out of L1. OPEN, there is nowhere to stream
+        it, so L1 takes it."""
         pa = pytest.importorskip("pyarrow")
         monkeypatch.setattr(FileBackend, "set_streaming", _raise_transient)
         monkeypatch.setattr(FileBackend, "set", _raise_transient)
@@ -548,7 +562,73 @@ class TestRealBackends:
         runs.clear()
         for _ in range(2):
             await _call(fn, "x")
-        assert runs == (["x"] if is_async else ["x", "x"])  # an async write never streams
+        assert runs == ["x"]
+
+    async def test_refusals_from_a_healthy_redis(self, request, is_async, live_breakers):
+        """A hand-built RedisBackend types what Redis refuses (OOM, WRONGTYPE) as the tenant-scoped one does."""
+        client = fakeredis.FakeRedis()
+        fn, runs = _decorate(request, is_async, RedisBackend(client_provider=_Provider(client)), l1_enabled=False)
+        (breaker,) = live_breakers
+        await _call(fn, "warm")
+
+        def full(*_: Any, **__: Any) -> None:
+            raise redis.exceptions.OutOfMemoryError("OOM command not allowed when used memory > 'maxmemory'")
+
+        client.set = client.setex = full  # type: ignore[method-assign]
+        for i in range(_THRESHOLD + 1):
+            await _call(fn, i)
+        assert (breaker.state, breaker.failure_count) == (CircuitState.CLOSED, 0)
+        runs.clear()
+        assert await _call(fn, "warm") == "v:warm"
+        assert runs == []  # reads still work, so the warm key is still a hit
+
+    @pytest.mark.parametrize("tenant_scoped", [True, False], ids=["tenant-scoped", "redis-backend"])
+    async def test_key_redis_cannot_encode(self, request, is_async, tenant_scoped, live_breakers):
+        """A lone surrogate is valid JSON input, so request text used as a key can hold one."""
+        client = fakeredis.FakeRedis()
+        backend = PerRequestRedisBackend(client, "t") if tenant_scoped else RedisBackend(client_provider=_Provider(client))
+        fn, _ = _decorate(request, is_async, backend, key=lambda x: x)
+        (breaker,) = live_breakers
+        for i in range(_THRESHOLD + 1):
+            x = f"\ud800{i}"
+            assert await _call(fn, x) == f"v:{x}"
+        assert (breaker.state, breaker.failure_count) == (CircuitState.CLOSED, 0)
+
+    async def test_failure_leaves_the_callers_exception_alone(self, request, is_async):
+        """A cached fallback called while handling another exception must not erase that one's traceback."""
+        backend = _Backend()
+        backend.down()
+        fn, _ = _decorate(request, is_async, backend)
+        try:
+            int("not a number")
+        except ValueError as exc:
+            await _call(fn, 1)
+            assert exc.__traceback__ is not None
+
+    async def test_concurrent_streamed_values_share_one_run(self, request, tmp_path, is_async, live_breakers):
+        pa = pytest.importorskip("pyarrow")
+        calls = threading.Barrier(1 if is_async else 10)
+
+        def body(x: int) -> Any:
+            time.sleep(0.05)
+            return pa.table({"x": [x]})
+
+        fn, runs = _decorate(
+            request, is_async, FileBackend(FileBackendConfig(cache_dir=tmp_path)), body=body, serializer="arrow"
+        )
+        _trip(live_breakers[0])
+        if is_async:
+            await asyncio.gather(*(fn(1) for _ in range(10)))
+        else:
+
+            def call() -> Any:
+                calls.wait(10)
+                return fn(1)
+
+            with ThreadPoolExecutor(10) as pool:
+                for future in [pool.submit(call) for _ in range(10)]:
+                    future.result(10)
+        assert runs == [1]
 
     async def test_no_breaker(self, request, is_async):
         """With the breaker off, a failed read still ends the call's backend requests and fills L1."""
@@ -612,8 +692,10 @@ class TestDoubleCheck:
     """An async miss re-reads L2 under the lock. That read failing ends the call's L2 use too."""
 
     @pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
-    async def test_failed_re_read_counts_once_and_writes_nothing(self, request, raises, live_breakers, monkeypatch):
+    @pytest.mark.parametrize("grants", [True, False], ids=["lock-granted", "lock-timed-out"])
+    async def test_failed_re_read_counts_once_and_writes_nothing(self, request, raises, grants, live_breakers, monkeypatch):
         backend = _LockingBackend()
+        backend.grants = grants
         real_get = backend.get
 
         def get(key: str) -> bytes | None:

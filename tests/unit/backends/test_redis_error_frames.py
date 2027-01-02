@@ -320,8 +320,8 @@ def test_redis_backend_failure_reaches_no_frame_holding_the_password(
     err = _raised(lambda: run(backend))
     assert isinstance(err, BackendError)
 
-    # Classification unchanged: RedisBackend does not classify by exception type.
-    assert err.error_type == BackendErrorType.UNKNOWN
+    # Typed as the tenant-scoped backend types it: the circuit breaker counts by type.
+    assert err.error_type == classify_redis_error(exc_type()).error_type
     assert err.message == f"Redis {command} failed: {err.original_exception.exc_type.__name__}"  # type: ignore[union-attr]
     _assert_class_only_cause(err, exc_type)
     assert _cachekit_locals_holding(err, password, below_caller=True) == []

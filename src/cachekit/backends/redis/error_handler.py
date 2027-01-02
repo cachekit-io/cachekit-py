@@ -158,6 +158,7 @@ def classify_redis_error(
         - TimeoutError: TIMEOUT (operation exceeded time limit)
         - AuthenticationError, NoPermissionError: AUTHENTICATION (alert ops)
         - ResponseError, DataError, InvalidResponse, LockError: PERMANENT (data or protocol error)
+        - UnicodeError: PERMANENT (a key redis-py cannot encode, such as one holding a lone surrogate)
         - ReadOnlyError, ClusterDownError, TryAgainError: TRANSIENT (temporary cluster state)
         - All others: UNKNOWN (log and investigate)
     """
@@ -253,8 +254,9 @@ def classify_redis_error(
     except ImportError:
         pass  # Older redis-py version, skip cluster-specific handling
 
-    # PERMANENT: Unfixable errors (data format, protocol errors)
-    if isinstance(exc, (ResponseError, DataError, InvalidResponse, LockError)):
+    # PERMANENT: Unfixable errors (data format, protocol errors, a key that cannot be encoded: request text
+    # can reach a key, so counting it would let one client open the breaker for everyone)
+    if isinstance(exc, (ResponseError, DataError, InvalidResponse, LockError, UnicodeError)):
         return BackendError(
             f"Permanent Redis error: {type(exc).__name__}",
             error_type=BackendErrorType.PERMANENT,

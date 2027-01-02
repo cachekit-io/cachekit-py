@@ -399,7 +399,7 @@ print(f"Failures: {health['circuit_breaker']['failure_count']}")
 A: Raise `failure_threshold` or `recovery_timeout`, and look in the logs for the failures that count (listed under [Circuit breaker open](../error-codes.md#circuit-breaker-open)). The usual ones are an unreachable Redis and requests that time out. The function raising never counts, and neither does a full connection pool or a value the backend refuses.
 
 **Q: My function runs on every call while the circuit is OPEN**
-A: While the circuit is OPEN, L1 is the only cache. With L1 on, your function runs once per key, process and TTL. It runs on every call if L1 is off, if the result is too large for L1, if a sync function streams Arrow values to the File backend, or if the backend was never built. Once the cooldown has passed, the circuit admits probe calls again and closes after 3 successful probes.
+A: While the circuit is OPEN, L1 is the only cache. With L1 on, your function runs once per key, process and TTL. It runs on every call if L1 is off, if the result is too large for L1, or if the backend was never built. Once the cooldown has passed, the circuit admits probe calls again and closes after 3 successful probes.
 
 **Q: Want to disable circuit breaker for testing**
 A: Pass `circuit_breaker=CircuitBreakerConfig(enabled=False)`.
