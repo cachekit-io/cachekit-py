@@ -324,29 +324,30 @@ The regression gate is the instruction budget: `make perf-ir` on your machine, a
 
 | Path | What one call does | CPython 3.12 | CPython 3.14 |
 |------|--------------------|-------------:|-------------:|
-| `l1_hit` | `@cache(backend=None)` L1 hit | 2,936 | 2,758 |
-| `l1_hit_backed` | `@cache` with a backend configured, L1 hit (never reaches the in-process dict backend; decodes the verified MessagePack L1 holds after the first hit). The backend keeps an L1 hit-latency report, as a CacheKit Cloud backend with telemetry on does, so each call pays the 1-in-256 timing draw and the timed hits' clock reads ([Telemetry](backends/cachekitio.md#telemetry)) | 81,040 | 81,736 |
-| `l1_hit_backed_auto` | `@cache` with `serializer="auto"` and a backend that keeps no hit-latency report, L1 hit (decodes the verified MessagePack the auto serializer keeps) | 81,299 | 81,600 |
-| `l1_hit_interop` | `@cache(interop=..., namespace=...)` with a backend that keeps no hit-latency report, L1 hit (builds its interop key, decodes the plain MessagePack value L1 holds) | 106,198 | 106,135 |
-| `minimal_l1_hit` | `@cache.minimal(backend=None)` L1 hit | 2,936 | 2,758 |
-| `local_hit` | `@cache.local()` hit (the stored object itself, no key built, no lock taken) | 3,089 | 2,940 |
-| `l2_hit` | `@cache`, L1 disabled, L2 hit, as one in-process single-flight trip | 161,386 | 156,451 |
-| `miss` | `@cache`, L1 disabled, L2 miss, compute, L2 write, all as one in-process single-flight trip | 213,990 | 205,148 |
-| `secure_l1_hit` | `@cache.secure` L1 hit (builds its key, decrypts the ciphertext L1 holds) | 123,052 | 123,557 |
-| `l2_hit_async_metrics` | `l2_hit` with the metrics collector in batched mode | 161,532 | 156,617 |
-| `serializer_default` | `StandardSerializer` round trip, small dict | 46,087 | 46,495 |
-| `serializer_default_records` | `StandardSerializer` round trip, list of 100 six-field records (dict-heavy decode) | 1,000,277 | 984,853 |
-| `serializer_auto` | `AutoSerializer` round trip | 51,632 | 52,130 |
-| `serializer_orjson` | `OrjsonSerializer` round trip | 22,177 | 22,514 |
-| `serializer_arrow` | `ArrowSerializer` round trip, 100-row DataFrame | 1,971,905 | 1,981,779 |
-| `serializer_arrow_usgs` | `ArrowSerializer` round trip, real 12,535-row DataFrame (see Real data below) | 61,754,496 | 61,287,381 |
-| `serializer_auto_usgs` | `AutoSerializer` round trip, same frame (it hands the frame to Arrow) | 61,750,294 | 61,294,994 |
-| `serializer_encrypted` | `EncryptionWrapper` encrypt + decrypt round trip | 87,357 | 88,750 |
-| `byte_storage_store_40b` | `ByteStorage.store()` alone, 40-byte compressible input (under cachekit-core's 64-byte literals-only LZ4 threshold) | 2,042 | 1,967 |
-| `byte_storage_store_1k` | `ByteStorage.store()` alone, 1 KiB of address-like text (from 64 bytes to under 4 KiB, cachekit-core compresses with one LZ4 table kept per thread) | 22,327 | 22,201 |
-| `byte_storage_store_64k` | `ByteStorage.store()` alone, 64 KiB of address-like text | 720,435 | 724,450 |
-| `file_set` | `FileBackend.set()` overwriting one key in a 1,000-entry cache (no eviction) | 75,723 | 73,714 |
-| `object_cache_put_full` | `ObjectCache.put()` of a new key into a full 10,000-entry byte budget (evicts the LRU entry; nothing expired) | 165,267 | 161,430 |
+| `l1_hit` | `@cache(backend=None)` L1 hit | 2,942 | 2,765 |
+| `l1_hit_backed` | `@cache` with a backend configured, L1 hit (never reaches the in-process dict backend; decodes the verified MessagePack L1 holds after the first hit). The backend keeps an L1 hit-latency report, as a CacheKit Cloud backend with telemetry on does, so each call pays the 1-in-256 timing draw and the timed hits' clock reads ([Telemetry](backends/cachekitio.md#telemetry)) | 81,377 | 81,658 |
+| `l1_hit_backed_auto` | `@cache` with `serializer="auto"` and a backend that keeps no hit-latency report, L1 hit (decodes the verified MessagePack the auto serializer keeps) | 81,376 | 81,504 |
+| `l1_hit_interop` | `@cache(interop=..., namespace=...)` with a backend that keeps no hit-latency report, L1 hit (builds its interop key, decodes the plain MessagePack value L1 holds) | 106,070 | 105,974 |
+| `minimal_l1_hit` | `@cache.minimal(backend=None)` L1 hit | 2,936 | 2,765 |
+| `local_hit` | `@cache.local()` hit (the stored object itself, no key built, no lock taken) | 3,083 | 2,947 |
+| `l2_hit` | `@cache`, L1 disabled, L2 hit, as one in-process single-flight trip | 161,746 | 156,594 |
+| `miss` | `@cache`, L1 disabled, L2 miss, compute, L2 write, all as one in-process single-flight trip | 215,501 | 206,862 |
+| `secure_l1_hit` | `@cache.secure` L1 hit (builds its key, decrypts the ciphertext L1 holds) | 123,337 | 123,372 |
+| `l2_hit_async_metrics` | `l2_hit` with the metrics collector in batched mode | 161,981 | 156,659 |
+| `serializer_default` | `StandardSerializer` round trip, small dict | 46,172 | 46,393 |
+| `serializer_default_records` | `StandardSerializer` round trip, list of 100 six-field records (dict-heavy decode) | 1,005,229 | 977,148 |
+| `serializer_default_datetimes` | `StandardSerializer` round trip, the same 100 records with a datetime in each (the decode revives each one itself, without the Python hook) | 3,020,775 | 3,022,841 |
+| `serializer_auto` | `AutoSerializer` round trip | 51,693 | 52,089 |
+| `serializer_orjson` | `OrjsonSerializer` round trip | 21,746 | 22,491 |
+| `serializer_arrow` | `ArrowSerializer` round trip, 100-row DataFrame | 1,975,116 | 1,982,703 |
+| `serializer_arrow_usgs` | `ArrowSerializer` round trip, real 12,535-row DataFrame (see Real data below) | 61,791,817 | 61,277,122 |
+| `serializer_auto_usgs` | `AutoSerializer` round trip, same frame (it hands the frame to Arrow) | 61,792,676 | 61,305,204 |
+| `serializer_encrypted` | `EncryptionWrapper` encrypt + decrypt round trip | 87,521 | 88,641 |
+| `byte_storage_store_40b` | `ByteStorage.store()` alone, 40-byte compressible input (under cachekit-core's 64-byte literals-only LZ4 threshold) | 2,048 | 1,919 |
+| `byte_storage_store_1k` | `ByteStorage.store()` alone, 1 KiB of address-like text (from 64 bytes to under 4 KiB, cachekit-core compresses with one LZ4 table kept per thread) | 22,396 | 22,199 |
+| `byte_storage_store_64k` | `ByteStorage.store()` alone, 64 KiB of address-like text | 720,437 | 720,418 |
+| `file_set` | `FileBackend.set()` overwriting one key in a 1,000-entry cache (no eviction) | 75,604 | 73,559 |
+| `object_cache_put_full` | `ObjectCache.put()` of a new key into a full 10,000-entry byte budget (evicts the LRU entry; nothing expired) | 165,551 | 161,460 |
 
 Budgets are per interpreter (minor version, build flavour, machine); an interpreter without budgets fails with `no budget`. Every committed budget comes from one reference machine: x86_64, Ubuntu 24.04, glibc 2.39, valgrind 3.22.0, CPython 3.12.12 and 3.14.3 (uv's builds), the release extension that `uv sync` builds, and the dependencies in `uv.lock`. Counts depend on that whole build, so on any other machine, record a baseline on `main` first (`--update --allow-increase`) and compare your branch against it. `l2_hit` and `l2_hit_async_metrics` cost the same within 0.4%: a cache operation records into per-thread cells in either mode.
 
