@@ -337,7 +337,7 @@ The regression gate is the instruction budget: `make perf-ir` on your machine, a
 | `serializer_default` | `StandardSerializer` round trip, small dict | 46,087 | 46,495 |
 | `serializer_default_records` | `StandardSerializer` round trip, list of 100 six-field records (dict-heavy decode) | 1,000,277 | 984,853 |
 | `serializer_auto` | `AutoSerializer` round trip | 51,632 | 52,130 |
-| `serializer_orjson` | `OrjsonSerializer` round trip | 22,177 | 22,514 |
+| `serializer_orjson` | `OrjsonSerializer` round trip (meteorjson 3.13.0) | 23,480 | 24,321 |
 | `serializer_arrow` | `ArrowSerializer` round trip, 100-row DataFrame | 1,971,905 | 1,981,779 |
 | `serializer_arrow_usgs` | `ArrowSerializer` round trip, real 12,535-row DataFrame (see Real data below) | 61,754,496 | 61,287,381 |
 | `serializer_auto_usgs` | `AutoSerializer` round trip, same frame (it hands the frame to Arrow) | 61,750,294 | 61,294,994 |
