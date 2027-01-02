@@ -358,11 +358,14 @@ class TestResolvedOnceAtFirstCall:
         nothing_configured.assert_not_called()
         assert _state(wrapped)["l1_only"] is True
 
-    def test_invalidation_before_first_call_settles_it(self, nothing_configured: mock.MagicMock) -> None:
-        """invalidate_cache() pins the outcome, as it pins a resolved backend today."""
+    def test_invalidation_before_first_call_does_not_settle_it(self, nothing_configured: mock.MagicMock) -> None:
+        """The first call decides (tests/unit/config/test_backend_pinning.py); there is no L2 to delete from yet."""
         wrapped = cache(_named(lambda x: x, "inv_first"))
-        wrapped.invalidate_cache(1)
+        assert wrapped.invalidate_cache(1) is InvalidationOutcome.NO_L2
+        assert _state(wrapped)["l1_only"] is False
+        wrapped(1)
         assert _state(wrapped)["l1_only"] is True
+        nothing_configured.assert_not_called()
 
     def test_cache_info_before_first_call_does_not_settle(self, nothing_configured: mock.MagicMock) -> None:
         wrapped = cache(_named(lambda x: x, "info_first"))
