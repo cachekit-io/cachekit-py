@@ -7,7 +7,7 @@
 Backend-agnostic caching with intent-based decorators — circuit breaker, distributed locking, Prometheus metrics, and optional zero-knowledge encryption on a Rust-powered core; zero config to start, any backend when you scale.
 
 > [!NOTE]
-> **Status: beta** — CacheKit is in closed beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases.
+> **Status: beta** — This SDK is open source and in beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases. CacheKit Cloud, the hosted service, is in closed beta: sign-up is by waitlist at [dash.cachekit.io](https://dash.cachekit.io).
 >
 > 🐛 **Found a bug or a rough edge?** Please [open an issue][issues-url] — your feedback directly shapes the path to 1.0.
 
