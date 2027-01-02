@@ -107,6 +107,7 @@ fn _rust_serializer(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(python_bindings::unpackb_auto_py, m)?)?;
     m.add_function(wrap_pyfunction!(python_bindings::unpackb_interop_py, m)?)?;
     m.add("MARKER_KEYS", msgpack_decode::marker_keys(m.py())?)?;
+    msgpack_decode::iso_parsers(m.py())?;
     // Test-only probe of the zero-copy buffer borrow (tests/critical/test_decrypt_buffer_input.py)
     m.add_function(wrap_pyfunction!(python_bindings::bytes_view_borrows_py, m)?)?;
 

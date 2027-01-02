@@ -9,7 +9,8 @@ extension now does both in one pass. These tests hold it to that reference, inpu
 - every input it refuses raises the same exception class, and a bound it refuses with is refused
   with the same ``Unpack failed: MessagePack document ...`` message, so the bounds tests and the
   read paths' error handling see what they saw before;
-- the hook runs only on maps holding a marker key (the rule the speed rests on), and a heap
+- the hook runs only on maps holding a marker key (the rule the speed rests on; the temporal markers the
+  decode revives without it are ``tests/unit/test_temporal_decode.py``'s), and a heap
   amplification payload costs no more than it did;
 - no path leaks an object it allocates, nor a reference to its input, the input's buffer or the hook,
   and the decode is safe to run from many threads.
@@ -266,15 +267,16 @@ def test_the_hook_runs_only_on_maps_holding_a_marker_key() -> None:
     doc = _pack(
         {
             "plain": {"a": 1},
-            "dated": datetime(2024, 1, 15),
+            "dated": datetime(2024, 1, 15),  # revived by the decode itself: see test_temporal_decode.py
             "look-alike": {"__date__": False, "value": 1, "x": 2},
+            "malformed": {"__time__": True, "value": "12:30", "x": 2},
             "bin key": {b"__date__": True, "value": "2024-01-15"},
             "as a value": {"k": "__date__"},
         },
         use_bin_type=True,
     )
     unpackb_standard(doc, MSGPACK_MAX_NESTING, hook)
-    assert seen == [{"__datetime__": True, "value": "2024-01-15T00:00:00"}, {"__date__": False, "value": 1, "x": 2}]
+    assert seen == [{"__date__": False, "value": 1, "x": 2}, {"__time__": True, "value": "12:30", "x": 2}]
 
 
 # ── heap, references, threads ─────────────────────────────────────────────────────────────────

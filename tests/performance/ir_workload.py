@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,8 @@ def build_workload(path: str) -> Callable[[], object]:
         {"id": i, "name": f"user-{i}", "email": f"user-{i}@example.com", "active": i % 2 == 0, "score": i * 0.5, "team": "ops"}
         for i in range(100)
     ]
+    # The same records, each with a datetime: its marker map is the one map shape the decoder revives itself.
+    dated = [{**r, "at": datetime(2024, 1, 15, 9, 30, i % 60, i, tzinfo=UTC)} for i, r in enumerate(records)]
     frame = pd.DataFrame({"id": range(100), "score": [i * 0.5 for i in range(100)]})
     master_key = "ab" * 32
 
@@ -199,6 +202,8 @@ def build_workload(path: str) -> Callable[[], object]:
         return roundtrip(get_serializer(path.removeprefix("serializer_").removesuffix("_usgs")), usgs)
     if path == "serializer_default_records":
         return roundtrip(get_serializer("default"), records)
+    if path == "serializer_default_datetimes":
+        return roundtrip(get_serializer("default"), dated)
     if path == "serializer_encrypted":
         encrypted = EncryptionWrapper(master_key=bytes.fromhex(master_key), previous_master_keys=[])
         return roundtrip(encrypted, value, cache_key="ns:bench:func:m.f:args:" + "0" * 64 + ":0")

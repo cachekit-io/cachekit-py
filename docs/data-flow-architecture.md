@@ -741,8 +741,9 @@ def deserialize(data: bytes, metadata) -> Any:
 
     # MessagePack decode (StandardSerializer): one Rust pass that enforces the untrusted-decode
     # bounds (nesting <= 1,024; no header claiming more than the input can back), builds the
-    # Python objects, and runs the datetime hook only on maps holding a marker key. A decode that
-    # fails re-runs the structure walk over the whole input, so the walk's error wins.
+    # Python objects, and runs the datetime hook only on maps holding a marker key. A datetime, date
+    # or time in the exact bytes cachekit writes it revives itself, with the same fromisoformat. A
+    # decode that fails re-runs the structure walk over the whole input, so the walk's error wins.
     # AutoSerializer (unpackb_auto) and interop reads (unpackb_interop) run the same pass with
     # their own hooks and marker keys.
     return unpackb_standard(original_data, MSGPACK_MAX_NESTING, _standard_object_hook)  # illustrative

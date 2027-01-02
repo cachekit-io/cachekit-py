@@ -15,7 +15,9 @@
 //! a bound the walk would refuse anywhere in the document wins over a decode error before it.
 //!
 //! The hook runs only on a map holding a `str` key equal to one of its caller's marker keys. Any
-//! other map it would return unchanged, because each marker test reads its key with `dict.get`.
+//! other map it would return unchanged, because each marker test reads its key with `dict.get`. Nor
+//! does it run on a datetime, date or time map in the exact bytes cachekit writes: all three hooks
+//! would pass its str to `fromisoformat`, which the decode calls itself (`temporal`).
 //!
 //! Interop keys (IOP-18) may be of any type. A map's `str` and `bytes` keys go straight into its dict:
 //! they hash under the per-process secret, so no input can make that build quadratic. From its first
@@ -38,7 +40,11 @@ use cachekit_core::check_msgpack_structure;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTime, PyTuple,
+    PyType,
+};
+use pyo3::PyTypeInfo;
 
 use crate::short_bytes::{load8, same, word};
 
@@ -54,6 +60,14 @@ const AUTO_MARKERS: &[&[u8]] = &[
     b"__tuple__",
     b"__set__",
     b"__ndarray__",
+];
+
+/// What follows the map header (`0x82`) in the marker map of a datetime, a date and a time, as every
+/// cachekit writer emits it, up to its ISO-8601 str: the marker key, `True`, `"value"`.
+const TEMPORAL_FORMS: [&[u8]; 3] = [
+    b"\xac__datetime__\xc3\xa5value",
+    b"\xa8__date__\xc3\xa5value",
+    b"\xa8__time__\xc3\xa5value",
 ];
 
 /// `Decoder::is_marker` tests `__` before the list, so every marker key must start with it.
@@ -434,12 +448,52 @@ impl<'a, 'py> Decoder<'a, 'py> {
         made.map(Some).map_err(|e| restore(py, e))
     }
 
+    /// The datetime, date or time of a two-entry map whose header was just read, if the map's bytes are
+    /// exactly those every cachekit writer emits for one: a `TEMPORAL_FORMS` prefix, then a fixstr or
+    /// str8. Each reader's hook makes this same `fromisoformat` call on that map, so neither the hook nor
+    /// the map is needed. For any other bytes, and for a map that breaks a bound, it returns None with
+    /// nothing consumed, and `open` reads the map as any other.
+    #[inline(never)]
+    fn temporal(&mut self) -> Result<Option<Bound<'py, PyAny>>, Fail> {
+        let rest = &self.data[self.pos..];
+        let Some(form) = TEMPORAL_FORMS.iter().position(|f| rest.starts_with(f)) else {
+            return Ok(None);
+        };
+        let (len, rest) = match rest[TEMPORAL_FORMS[form].len()..] {
+            [head @ 0xa0..=0xbf, ref rest @ ..] => (usize::from(head & 0x1f), rest),
+            [0xd9, len, ref rest @ ..] => (usize::from(len), rest),
+            _ => return Ok(None),
+        };
+        let Some((iso, after)) = rest.split_at_checked(len) else {
+            return Ok(None);
+        };
+        // The walk's checks on this map's header and four elements, in one. Each element takes at least
+        // one byte, so if what is owed after the map fits in what follows it, every earlier check passes.
+        if self.pending > after.len() as u64 {
+            return Ok(None);
+        }
+        self.pos = self.data.len() - after.len();
+        let iso = self.decode_utf8(iso)?;
+        iso_parsers(self.py)
+            .and_then(|parsers| parsers[form].bind(self.py).call1((iso,)))
+            .map(Some)
+            .map_err(|e| restore(self.py, e))
+    }
+
     /// Open a container of `n` elements (`2n` slots for a map). Returns None after pushing a
     /// non-empty one, or the empty container.
     fn open(&mut self, is_map: bool, n: u64) -> Result<Option<Bound<'py, PyAny>>, Fail> {
         // An empty container is still a level, so depth is checked before the n > 0 push.
         if self.stack.len() >= self.max_depth {
             return Err(Fail::Bound);
+        }
+        // Here, not as an arm of `decode`'s match: there it cost every other document up to 2% more
+        // instructions. 0x82: no writer emits the map16 or map32 header that also reads as `n == 2`. The
+        // byte after it, the first of each `TEMPORAL_FORMS` prefix, spares other maps the call.
+        if is_map && n == 2 && matches!(self.data[self.pos - 1..], [0x82, 0xa8 | 0xac, ..]) {
+            if let Some(made) = self.temporal()? {
+                return Ok(Some(made));
+            }
         }
         let owed = if is_map { 2 * n } else { n };
         self.account(0, owed)?;
@@ -577,6 +631,22 @@ fn hold<'py>(
     Ok((pairs, next + 1))
 }
 
+/// `fromisoformat` of `datetime`, `date` and `time`, in `TEMPORAL_FORMS` order. The module's init makes
+/// the first call, so they are the classes the serializers import beside it: resolved on the first
+/// decode instead, a test that had replaced `datetime.datetime` by then (freezegun) would leave its
+/// replacement here for the life of the process, on a stable-ABI build.
+pub fn iso_parsers(py: Python<'_>) -> PyResult<&[Py<PyAny>; 3]> {
+    static PARSERS: PyOnceLock<[Py<PyAny>; 3]> = PyOnceLock::new();
+    PARSERS.get_or_try_init(py, || {
+        let parser = |class: Bound<'_, PyType>| class.getattr("fromisoformat").map(Bound::unbind);
+        Ok([
+            parser(PyDateTime::type_object(py))?,
+            parser(PyDate::type_object(py))?,
+            parser(PyTime::type_object(py))?,
+        ])
+    })
+}
+
 fn msgpack_attr<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
     static MSGPACK: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
     MSGPACK
@@ -601,8 +671,8 @@ pub fn marker_keys(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 }
 
 /// Decode `data` as `unpackb_bounded(data, raw=False, use_list=True, object_hook=hook)` does
-/// (see the module docs), calling `hook` only on maps holding a `__datetime__`, `__date__` or
-/// `__time__` key: StandardSerializer's decode.
+/// (see the module docs), calling `hook` only on maps that hold a `__datetime__`, `__date__` or
+/// `__time__` key and are not the exact bytes cachekit writes for one: StandardSerializer's decode.
 pub fn unpackb_standard(
     py: Python<'_>,
     data: &[u8],
@@ -626,8 +696,8 @@ pub fn unpackb_auto(
 /// Decode `data` as `unpackb_bounded(data, raw=False, strict_map_key=False,
 /// object_pairs_hook=pairs_hook)` does, where `pairs_hook` builds a map and returns
 /// `hook(dict(pairs))` (`interop.py`'s `_build_map` and `_revive_sentinels`). A map whose keys are all
-/// `str` or `bytes` is built here and goes to `hook` only if it holds a `__datetime__`, `__date__` or
-/// `__time__` key; one holding any other key goes to `pairs_hook` (see the module docs).
+/// `str` or `bytes` is built here and goes to `hook` only as in [`unpackb_standard`]; one holding any
+/// other key goes to `pairs_hook` (see the module docs).
 pub fn unpackb_interop(
     py: Python<'_>,
     data: &[u8],
