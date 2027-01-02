@@ -6,7 +6,25 @@ Handles version differences in redis-py library.
 
 from __future__ import annotations
 
-from cachekit.backends.errors import BackendError, BackendErrorType
+from cachekit.backends.errors import BackendError, BackendErrorType, LocalCapacityError
+
+# redis-py raises a plain ConnectionError with one of these texts when its pool has no connection to give:
+# the blocking pool cachekit builds, once its wait times out, and the non-blocking one a caller may supply.
+_POOL_EXHAUSTED = ("No connection available.", "Too many connections")
+
+
+def is_pool_exhausted(exc: BaseException) -> bool:
+    """Whether ``exc`` is redis-py's pool-exhaustion error: this process's pool had no connection to give.
+
+    >>> from redis.exceptions import ConnectionError as RedisConnectionError
+    >>> is_pool_exhausted(RedisConnectionError("No connection available."))
+    True
+    >>> is_pool_exhausted(RedisConnectionError("max number of clients reached"))  # the server's own limit
+    False
+    """
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    return isinstance(exc, RedisConnectionError) and str(exc) in _POOL_EXHAUSTED
 
 
 class RedisClientError(Exception):
@@ -96,6 +114,11 @@ def classify_redis_error(
         >>> error.original_exception.exc_type is RedisConnectionError
         True
 
+        An exhausted connection pool is load in this process, not a fault of the server:
+
+        >>> classify_redis_error(RedisConnectionError("No connection available."), operation="get")
+        LocalCapacityError('Redis connection pool exhausted', error_type='transient')
+
         Timeout errors get their own category for timeout-specific handling:
 
         >>> from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -130,6 +153,7 @@ def classify_redis_error(
         'unknown'
 
     Classification rules:
+        - ConnectionError for an exhausted pool: TRANSIENT, as a LocalCapacityError
         - ConnectionError, BusyLoadingError: TRANSIENT (connection lost or server loading)
         - TimeoutError: TIMEOUT (operation exceeded time limit)
         - AuthenticationError, NoPermissionError: AUTHENTICATION (alert ops)
@@ -187,6 +211,16 @@ def classify_redis_error(
         return BackendError(
             f"Redis timeout: {type(exc).__name__}",
             error_type=BackendErrorType.TIMEOUT,
+            original_exception=cause,
+            operation=operation,
+            key=key,
+        )
+
+    # TRANSIENT, and never counted toward the circuit breaker: the pool had no connection to give
+    if is_pool_exhausted(exc):
+        return LocalCapacityError(
+            "Redis connection pool exhausted",
+            error_type=BackendErrorType.TRANSIENT,
             original_exception=cause,
             operation=operation,
             key=key,

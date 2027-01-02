@@ -25,8 +25,9 @@ from .._rust_serializer import HitCounter, HitMemo
 # memoises compute one key. rust/src/l1_hit.rs documents which calls it takes and the memo's bounds.
 from .._rust_serializer import memo_key as _memo_key
 from ..backends.base import _WRITE_DEADLINES
-from ..backends.errors import BackendError, MissingTenantError, UnsupportedTenantError
+from ..backends.errors import BackendError, LocalCapacityError, MissingTenantError, UnsupportedTenantError
 from ..cache_handler import (
+    BackendCallError,
     CacheHandlerStrategy,
     CacheHit,
     CacheOperationHandler,
@@ -45,6 +46,7 @@ from ..cache_handler import (
     supports_fill_lock,
     supports_key_tracking,
     supports_locking,
+    supports_streaming_write,
     supports_swr,
     supports_ttl_inspection,
     warn_ttl_refresh_unsupported,
@@ -62,7 +64,7 @@ from ..interop import (
 from ..key_generator import CacheKeyGenerator
 from ..l1_cache import DEFAULT_L1_TTL_SECONDS, get_l1_cache
 from ..object_cache import ObjectCache, ScopedEpochStripes
-from ..reliability import CircuitBreakerConfig
+from ..reliability import BackendErrorClassifier, CircuitBreakerConfig
 from ..serializers import SERIALIZER_REGISTRY
 from ..serializers.base import SerializationError
 from ..serializers.encryption_wrapper import (
@@ -1002,9 +1004,40 @@ def create_cache_wrapper(
                     resolved,
                     backpressure_controller=features.backpressure,
                     ttl_refresh_threshold=ttl_refresh_threshold,
+                    raise_failures=True,  # a failed read or write reaches _l2_failed
                 )
             )
             _handler_backend = resolved
+
+    def _count_l2_failure(error: Exception, cycle: int) -> None:
+        """Report a failed backend read or write to the circuit breaker, for the admission ``cycle``.
+
+        Only what BackendErrorClassifier counts is a failure. Anything else (an oversized value, a
+        rejected credential, an exhausted connection pool) says nothing about the backend's health, so
+        the call ends with no outcome and its HALF_OPEN probe slot goes to the next one.
+        """
+        if features.circuit_breaker is None:
+            return
+        if BackendErrorClassifier.is_circuit_breaker_failure(error):
+            features.circuit_breaker.record_failure(error, cycle=cycle)
+        else:
+            features.release_probe(cycle)
+
+    def _l2_failed(error: Exception, operation: str, cache_key: str, started: float, cycle: int) -> None:
+        """One call's failed L2 read or write: the breaker's outcome for it, the metric and the log line.
+        The call records nothing else on the breaker afterwards. ``started`` is a perf_counter reading."""
+        if isinstance(error, BackendCallError):
+            error = error.error
+        _count_l2_failure(error, cycle)
+        features.handle_cache_error(
+            error=error,
+            operation=operation,
+            cache_key=cache_key or "unknown",
+            namespace=namespace or "default",
+            duration_ms=(time.perf_counter() - started) * 1000,
+            count_toward_breaker=False,  # counted above
+            serializer="rust",
+        )
 
     # ---- Backed-mode stale-while-revalidate (spec/saas-api.md#stale-while-revalidate) ----
     # Past-TTL SWR: the backend keeps serving an entry for a stale-grace window past
@@ -1380,32 +1413,39 @@ def create_cache_wrapper(
         if _is_trackable():
             await asyncio.to_thread(_track_and_record, cache_key)
 
-    async def _set_l2_async(cache_key: str, serialized_data: bytes) -> tuple[bool, bool, float | None]:
-        """An async L2 write: (stored, tracked, l1_until). Where the handler can (set_tracked_async), the
-        key-registry write rides in the same round trip and thread hop, and tracked is True; otherwise the
-        caller tracks a stored key itself (_track_and_record_async). l1_until bounds the writer's L1 copy
-        (cache_handler._written_copy_expiry), None where the backend reports no freshness."""
+    async def _set_l2_async(cache_key: str, serialized_data: bytes) -> tuple[bool, bool, float | None, Exception | None]:
+        """An async L2 write: (stored, tracked, l1_until, error), as cache_handler._set_l2. Where the handler
+        can (set_tracked_async), the key-registry write rides in the same round trip and thread hop, and
+        tracked is True; otherwise the caller tracks a stored key itself (_track_and_record_async). l1_until
+        bounds the writer's L1 copy (cache_handler._written_copy_expiry), None where the backend reports no
+        freshness."""
         handler = operation_handler.cache_handler
         # Asked first: a backend without a registry never pays for the probe. Custom strategies predate set_tracked_async.
         set_tracked_async = getattr(handler, "set_tracked_async", None) if _is_trackable() else None
         if set_tracked_async is not None:
-            stored = await set_tracked_async(cache_key, serialized_data, ttl, _registry_id, _warn_track_failure)
+            try:
+                stored = await set_tracked_async(cache_key, serialized_data, ttl, _registry_id, _warn_track_failure)
+            except BackendCallError as exc:
+                return False, True, None, exc.error
             if stored is not None:
-                return stored, True, None
+                return stored, True, None, None
         reachable = getattr(handler, "_write_deadlines_reachable", None)  # the async path is not gated: one branch
         seen: list[tuple[float, float]] | None = (
             [] if (write_deadlines_reachable(handler) if reachable is None else reachable) else None
         )
         # Around the handler's own set_async. to_thread copies the context.
         token = None if seen is None else _WRITE_DEADLINES.set(seen)
+        error: Exception | None = None
         try:
             stored = await handler.set_async(cache_key, serialized_data, ttl=ttl, stale_ttl=_stale_ttl)  # type: ignore[union-attr]
+        except BackendCallError as exc:
+            stored, error = False, exc.error
         finally:
             if token is not None:
                 _WRITE_DEADLINES.reset(token)
         if seen is None:
-            return stored, False, None
-        return stored, False, _written_copy_expiry(getattr(handler, "backend", None), seen, stored, ttl)
+            return stored, False, None, error
+        return stored, False, _written_copy_expiry(getattr(handler, "backend", None), seen, stored, ttl), error
 
     def _l1_backfill_ttl(fresh_for: int | None) -> Any:
         """L1 TTL for a backfill from an L2 read, bounded by the server's remaining
@@ -1440,8 +1480,8 @@ def create_cache_wrapper(
         here is served WITHOUT scheduling a revalidation — spec-permitted
         (subsequent stale reads MAY re-trigger), and this path is already a
         double-fault rarity. Returns (cached_result, is_stale, fresh_for);
-        miss/error = (None, False, None), same degradation contract as
-        get_cached_value_async.
+        miss = (None, False, None), same contract as get_cached_value_async; a failed
+        read raises BackendCallError.
         """
         if _l2_freshness_capable():
             hit = await operation_handler.get_cached_value_with_freshness_async(cache_key, args, kwargs)
@@ -1557,7 +1597,7 @@ def create_cache_wrapper(
         )
 
     async def _l2_swr_recompute_store_async(
-        slot: object, cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any]
+        slot: object, cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any], cycle: int
     ) -> None:
         epoch = _stripes.seq  # before the function reads its source, as a miss reads it
         result = await func(*call_args, **call_kwargs)
@@ -1572,14 +1612,16 @@ def create_cache_wrapper(
         )
         if _moved_in_scope(cache_key, epoch):
             return  # invalidated while it ran: the result may predate it, so neither write runs
-        stored, tracked, l1_until = await _set_l2_async(cache_key, serialized_data)
+        stored, tracked, l1_until, error = await _set_l2_async(cache_key, serialized_data)
+        if error is not None:
+            _count_l2_failure(error, cycle)
         # Refresh L1 with the new fresh bytes (mirrors the miss-path store), bounded by the write (API-103).
         _put_l1_written(cache_key, serialized_data, l1_until, twin=_twin_key(call_args, call_kwargs), epoch=epoch)
         if stored and not tracked:
             await _track_and_record_async(cache_key)
 
     async def _l2_swr_revalidate_async(
-        slot: object, cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any]
+        slot: object, cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any], cycle: int
     ) -> None:
         """Background revalidation for async functions. Failures never reach the caller, only
         the log (_warn_refresh): the caller already got the stale value; the entry hard-expires
@@ -1590,15 +1632,17 @@ def create_cache_wrapper(
                 async with _backend.acquire_lock(cache_key, timeout=_l2_swr_lease_seconds, blocking_timeout=None) as got_lease:
                     if not got_lease:
                         return  # another client is revalidating — stale already served
-                    await _l2_swr_recompute_store_async(slot, cache_key, call_args, call_kwargs)
+                    await _l2_swr_recompute_store_async(slot, cache_key, call_args, call_kwargs, cycle)
             else:
-                await _l2_swr_recompute_store_async(slot, cache_key, call_args, call_kwargs)
+                await _l2_swr_recompute_store_async(slot, cache_key, call_args, call_kwargs, cycle)
         except Exception as exc:  # noqa: BLE001 — spec: revalidation failure must never surface to callers
             _warn_refresh(_refresh_failed_warn, "SWR revalidation failed", cache_key, exc)
         finally:
             _l2_swr_pool.release(slot)
 
-    def _l2_swr_revalidate_sync(slot: object, cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any]) -> None:
+    def _l2_swr_revalidate_sync(
+        slot: object, cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any], cycle: int
+    ) -> None:
         """Background revalidation for sync functions (daemon thread).
 
         Per-process single-flight only — the distributed lease API is
@@ -1616,7 +1660,9 @@ def create_cache_wrapper(
                 return  # invalidated while it ran: neither write runs
             # No registry_id: the key is tracked below, as before.
             handler = operation_handler.cache_handler
-            stored, _, l1_until = _set_l2(handler, cache_key, serialized_data, ttl, _stale_ttl, None, _warn_track_failure)
+            stored, _, l1_until, error = _set_l2(handler, cache_key, serialized_data, ttl, _stale_ttl, None, _warn_track_failure)
+            if error is not None:
+                _count_l2_failure(error, cycle)
             _put_l1_written(cache_key, serialized_data, l1_until, twin=_twin_key(call_args, call_kwargs), epoch=epoch)
             if stored:
                 _track_and_record(cache_key)
@@ -1625,8 +1671,13 @@ def create_cache_wrapper(
         finally:
             _l2_swr_pool.release(slot)
 
-    def _l2_swr_schedule(cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any], *, is_async: bool) -> None:
+    def _l2_swr_schedule(
+        cache_key: str, call_args: tuple[Any, ...], call_kwargs: dict[str, Any], *, is_async: bool, cycle: int
+    ) -> None:
         """Kick off background revalidation for a stale hit (at most one per key).
+
+        cycle is what features.admit() returned for the call that read the stale value. That call has
+        recorded its own success; a backend write that fails in the revalidation counts under it too.
 
         Arguments are deep-copied before scheduling (same contract as the L1-only
         SWR path): the cache key was computed from the arguments at call time, and
@@ -1647,7 +1698,7 @@ def create_cache_wrapper(
             return
         try:
             if is_async:
-                task = asyncio.create_task(_l2_swr_revalidate_async(slot, cache_key, call_args, call_kwargs))
+                task = asyncio.create_task(_l2_swr_revalidate_async(slot, cache_key, call_args, call_kwargs, cycle))
                 _l2_swr_pool.bind(slot, task)
             else:
                 # Snapshot the caller's context (captured in-request, where e.g. a
@@ -1658,7 +1709,7 @@ def create_cache_wrapper(
                 ctx = contextvars.copy_context()
                 threading.Thread(
                     target=ctx.run,
-                    args=(_l2_swr_revalidate_sync, slot, cache_key, call_args, call_kwargs),
+                    args=(_l2_swr_revalidate_sync, slot, cache_key, call_args, call_kwargs, cycle),
                     daemon=True,
                     name="cachekit-swr-revalidate",  # no key material (CWE-532)
                 ).start()
@@ -1690,11 +1741,10 @@ def create_cache_wrapper(
     def _uncached_result(result: _T) -> _T:
         """Return ``result`` from a degraded, uncached call, refusing what interop would refuse to store.
 
-        A call the breaker rejects, whose backend cannot be created, or whose sync L2 read
-        raises past the handler never reaches the store path, where interop raises InteropError
-        on an out-of-model value. Without this, that value contract would depend on breaker
-        state. Any other encode failure degrades here as it does on the store path,
-        where it never reaches the caller.
+        A call whose backend cannot be created, or that the breaker rejects before one was, never
+        reaches the store path, where interop raises InteropError on an out-of-model value.
+        Without this, that value contract would depend on breaker state. Any other encode failure
+        degrades here as it does on the store path, where it never reaches the caller.
         """
         if interop is None:
             return result
@@ -1890,15 +1940,16 @@ def create_cache_wrapper(
     )
 
     def _send_deferred(
-        cache_key: str, envelope: bytes, twin: str | None, handler: CacheHandlerStrategy, copy: _DeferredCopy
+        cache_key: str, envelope: bytes, twin: str | None, handler: CacheHandlerStrategy, copy: _DeferredCopy, cycle: int
     ) -> None:
         """A write-behind miss write, on the writer's thread in the caller's context: the backend write
         store_result would have made, then what the miss path does after a stored one.
 
         The key is recorded again after the L2 write, because _invalidate_key relies on every write
-        recording after its L2 set; the caller's own record came before it. Breaker accounting stays
-        with the caller, as today: a failed L2 write never counted toward it. The `set` metric times
-        the backend write alone, the caller having serialized.
+        recording after its L2 set; the caller's own record came before it. The call's breaker outcome is
+        this write's, under the cycle that admitted the call: the caller recorded none when it handed the
+        write over, so a backend that serves reads and fails writes still opens the breaker. The `set`
+        metric times the backend write alone, the caller having serialized.
         """
         start = time.perf_counter()
         # Trackable first: a backend without a registry never pays for set_tracked's probe.
@@ -1912,16 +1963,21 @@ def create_cache_wrapper(
             _drop_copy_outliving_write(cache_key, min(received + local_ttl, fresh_until), copy)
 
         try:
-            stored, tracked, l1_until = _set_l2(
+            stored, tracked, l1_until, error = _set_l2(
                 handler, cache_key, envelope, ttl, _stale_ttl, registry_id, _warn_track_failure, on_report=bound_at_receipt
             )
         except BaseException:
             # The write may have had its 2xx before it raised, and its bound is lost with the return: no copy.
             _drop_copy_outliving_write(cache_key, 0.0, copy)
+            features.release_probe(cycle)
             raise
         duration_ms = (time.perf_counter() - start) * 1000
         # Stored or not: a write that failed after its 2xx still bounds the copy (_written_copy_expiry).
         _drop_copy_outliving_write(cache_key, l1_until, copy)
+        if error is not None:
+            _count_l2_failure(error, cycle)
+        else:
+            features.record_success(cycle)
         if stored:
             get_logger().cache_stored(cache_key, ttl)
             _record(cache_key, twin)
@@ -1969,14 +2025,19 @@ def create_cache_wrapper(
             # The epoch lock nests inside the latch; nothing holding the epoch lock takes a latch.
             _put_l1(cache_key, serialized_data, None, twin=twin, epoch=epoch, expires_at=copy.put_until)
 
-    def _defer_write(cache_key: str, twin: str | None, envelope: bytes, *, copy: _DeferredCopy) -> bool:
+    def _defer_write(cache_key: str, twin: str | None, envelope: bytes, *, copy: _DeferredCopy, cycle: int) -> bool:
         """Hand a miss's serialized value to the writer. False if it refused: the caller writes it now."""
         handler = operation_handler.cache_handler
         assert _write_behind is not None and handler is not None  # noqa: S101 - only on the miss path, write_behind on
-        send = functools.partial(_send_deferred, cache_key, envelope, twin, handler, copy)
+        send = functools.partial(_send_deferred, cache_key, envelope, twin, handler, copy, cycle)
+
         # Discarded unsent (replaced, superseded or cancelled): this value never reaches L2, so its copy must not
         # serve on, whether it was put already or comes later (_put_deferred_copy then puts it bounded at 0).
-        never_sent = functools.partial(_drop_copy_outliving_write, cache_key, 0.0, copy)
+        # Its call then ends with no backend outcome, so it gives its probe slot back.
+        def never_sent() -> None:
+            features.release_probe(cycle)
+            _drop_copy_outliving_write(cache_key, 0.0, copy)
+
         return _write_behind.submit((_l2_scope(), cache_key), len(envelope), send, on_drop=never_sent)
 
     def _cancel_deferred(match: Callable[[Entry], bool], *, whole_function: bool, wait: bool = True) -> None:
@@ -2454,17 +2515,18 @@ def create_cache_wrapper(
                         )
                         _l1_cache.invalidate(cache_key)
 
-            # Guard clause: the circuit breaker rejected this call (OPEN, or HALF_OPEN
-            # with its probe budget spent) - run the function uncached. This sits
-            # outside the try below on purpose: that except records a failure, and a
-            # rejection is not one. Recorded, every rejected call would push the OPEN
-            # window forward and reopen HALF_OPEN, so the breaker never recovers.
+            # The circuit breaker rejected this call (OPEN, or HALF_OPEN with its probe budget
+            # spent): it skips L2 and keeps L1 and the sharing below (_backed_miss_sync), so an
+            # outage does not take them away. A rejection is never recorded as a failure: recorded,
+            # every rejected call would push the OPEN window forward and reopen HALF_OPEN, so the
+            # breaker never recovers.
             # The stats context first: every backend request from here on carries this function's stats.
             token = set_current_function_stats(_stats)
             probe_cycle = features.admit()  # None when rejected; 0 is an admission too
             if probe_cycle is None:
                 _log_breaker_rejection(cache_key)
-                return _uncached_result(func(*args, **kwargs))
+                if _backend is None:  # no key prefix yet, so nothing can be stored or shared under it
+                    return _uncached_result(func(*args, **kwargs))
 
             try:
                 if _backend is None:
@@ -2479,15 +2541,16 @@ def create_cache_wrapper(
                 raise
             except Exception as e:
                 # Guard clause: Client creation failed - early return with fallback
-                missing_tenant = isinstance(e, MissingTenantError)
-                if missing_tenant:
-                    # No tenant to build a backend for (RedisBackendProvider.get_backend): says nothing
-                    # about backend health, and every tenant of the function shares this breaker.
+                no_outcome = isinstance(e, (MissingTenantError, LocalCapacityError))
+                if no_outcome:
+                    # No tenant to build a backend for (RedisBackendProvider.get_backend), or no free
+                    # connection in this process's pool: says nothing about backend health, and every
+                    # tenant of the function shares this breaker.
                     features.release_probe(probe_cycle)
                 features.handle_cache_error(
                     error=e,
                     operation="client_creation",
-                    count_toward_breaker=not missing_tenant,
+                    count_toward_breaker=not no_outcome,
                     cycle=probe_cycle,
                     cache_key=cache_key or "unknown",
                     namespace=namespace or "default",
@@ -2500,7 +2563,8 @@ def create_cache_wrapper(
             if interop is not None and not interop_checked:
                 ensure_interop_backend_compatible(_backend)
 
-            if _l1_cache and invalidation.listener_start_due(_backend):
+            # Not for a rejected call: starting the listener connects to the backend.
+            if _l1_cache and probe_cycle is not None and invalidation.listener_start_due(_backend):
                 invalidation.start_listener(_backend)
             twin_key = _twin_key(args, kwargs)  # after the L1 lookup: an L1 hit records nothing
 
@@ -2514,7 +2578,7 @@ def create_cache_wrapper(
                 reset_current_function_stats(token)
 
     def _sync_shared_miss(
-        cache_key: str, args: tuple[Any, ...], kwargs: dict[str, Any], probe_cycle: int, twin_key: str | None
+        cache_key: str, args: tuple[Any, ...], kwargs: dict[str, Any], probe_cycle: int | None, twin_key: str | None
     ) -> Any:
         """_sync_call's backed miss: every concurrent miss on this key in this process shares one trip
         (single_flight), on the async path's terms (see _async_call). The flight key carries the backend's
@@ -2571,14 +2635,58 @@ def create_cache_wrapper(
         cycle = features.admit()
         if cycle is None:
             _log_breaker_rejection(cache_key)
-            return _uncached_result(func(*args, **kwargs)), None
         return _backed_miss_sync(cache_key, args, kwargs, cycle, twin_key)
+
+    def _fill_l1_only(
+        cache_key: str, result: Any, args: tuple[Any, ...], kwargs: dict[str, Any], twin_key: str | None, epoch: int
+    ) -> bytes | None:
+        """A miss's store when the call makes no L2 write: serialize, put in L1, and return the envelope
+        for the callers sharing the trip. Serialization errors behave as on the store path: a value
+        interop refuses and a keyring fault raise, anything else is logged and the value is not cached."""
+        started = time.perf_counter()
+        envelope: bytes | None = None
+        try:
+            envelope = operation_handler.serialization_handler.serialize_data(result, args, kwargs, cache_key=cache_key)
+            _put_l1(cache_key, envelope, ttl, twin=twin_key, epoch=epoch)
+        except (InteropError, KeyringConfigurationError):
+            raise
+        except Exception as e:
+            features.handle_cache_error(
+                error=e,
+                operation="cache_set",
+                cache_key=cache_key or "unknown",
+                namespace=namespace or "default",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                count_toward_breaker=False,  # the backend was not involved
+                serializer="rust",
+            )
+        return envelope
+
+    def _miss_without_l2_sync(
+        cache_key: str, args: tuple[Any, ...], kwargs: dict[str, Any], twin_key: str | None, epoch: int
+    ) -> tuple[Any, bytes | None]:
+        """The rest of a sync trip that makes no more backend requests: the breaker rejected the call, or
+        its L2 read failed. Runs the function and fills L1. It holds no probe slot and records no breaker
+        outcome. A value the store path would stream to the backend stays out of L1 here as it does there."""
+        _stats.record_miss()
+        result = func(*args, **kwargs)
+        if _stale_ttl is None and serialization_handler.supports_streaming_write() and supports_streaming_write(_backend):  # type: ignore[arg-type]
+            return result, None
+        return result, _fill_l1_only(cache_key, result, args, kwargs, twin_key, epoch)
+
+    async def _miss_without_l2_async(
+        cache_key: str, args: tuple[Any, ...], kwargs: dict[str, Any], twin_key: str | None, epoch: int
+    ) -> tuple[Any, bytes | None]:
+        """_miss_without_l2_sync for an async function: no distributed lock either, which is a backend request."""
+        _stats.record_miss()
+        result = await func(*args, **kwargs)
+        return result, _fill_l1_only(cache_key, result, args, kwargs, twin_key, epoch)
 
     def _backed_miss_sync(
         cache_key: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-        probe_cycle: int,
+        probe_cycle: int | None,
         twin_key: str | None,
     ) -> tuple[Any, bytes | None]:
         """One sync backed-mode trip after an L1 miss: L2 read, function, write. No distributed lock:
@@ -2587,13 +2695,17 @@ def create_cache_wrapper(
         Returns the value and its serialized envelope, as _backed_miss_async does, so a caller that
         shared this trip can decode its own copy. The envelope is None when there is none: a hit read
         through the mmap fast path, a value the store produced no bytes for (the serializer rejected
-        it, or it was streamed to the backend), or an error raised past the read path's own handling
-        (the function then ran uncached). A backend that fails a read or write does not get here: the
-        cache handler reports a miss and a failed store, so the trip still shares its envelope. Runs
-        once per concurrent miss on a key in this process (_thread_flights, in _sync_shared_miss).
+        it, or it was streamed to the backend). probe_cycle is None when the breaker rejected the
+        call: the trip then skips L2, as it does after a failed L2 read, and still fills L1 and
+        shares its envelope (_miss_without_l2_sync). It records one breaker outcome at most: its
+        failed read, or else its write. Runs once per concurrent miss on a key in this process
+        (_thread_flights, in _sync_shared_miss).
         An invalidation during the trip makes it write nothing (see _stripes; the check is store_result(epochs=)).
         """
         epoch = _stripes.seq  # before the L2 read (see _stripes)
+        if probe_cycle is None:
+            return _miss_without_l2_sync(cache_key, args, kwargs, twin_key, epoch)
+        read_failed = False
         # Try to get cached value with optional TTL refresh
         start_time = time.perf_counter()
         try:
@@ -2660,7 +2772,7 @@ def create_cache_wrapper(
                 # Not in a child forked without at-fork hooks, where a thread can hang in
                 # Thread.start(): stale is served until it hard-expires, then a miss recomputes.
                 if _sync_l2_stale and _l2_swr_active and not l1_cache._forked_without_hooks():
-                    _l2_swr_schedule(cache_key, args, kwargs, is_async=False)
+                    _l2_swr_schedule(cache_key, args, kwargs, is_async=False, cycle=probe_cycle)
 
                 return result, cached_data
         except (DecryptionAuthenticationError, KeyringConfigurationError):
@@ -2672,18 +2784,12 @@ def create_cache_wrapper(
             # uncached on every call.
             raise
         except Exception as e:
-            # Cache GET failed - execute function without caching
-            get_duration_ms = (time.perf_counter() - start_time) * 1000
-            features.handle_cache_error(
-                error=e,
-                operation="cache_get",
-                cycle=probe_cycle,
-                cache_key=cache_key or "unknown",
-                namespace=namespace or "default",
-                duration_ms=get_duration_ms,
-                serializer="rust",
-            )
-            return _uncached_result(func(*args, **kwargs)), None
+            read_failed = True
+            _l2_failed(e, "cache_get", cache_key, start_time, probe_cycle)
+        if read_failed:
+            # No write to a backend that just failed this call. Outside the handler above, so an exception
+            # of the function's does not carry the read's as its __context__.
+            return _miss_without_l2_sync(cache_key, args, kwargs, twin_key, epoch)
 
         # CACHE MISS - Execute function and cache result. No distributed lock (the backend lock
         # protocol is async-only), so across processes nothing dedups this run; within this one,
@@ -2726,7 +2832,7 @@ def create_cache_wrapper(
                 stale_ttl=_stale_ttl,
                 defer=None
                 if deferred_copy is None
-                else functools.partial(_defer_write, cache_key, twin_key, copy=deferred_copy),
+                else functools.partial(_defer_write, cache_key, twin_key, copy=deferred_copy, cycle=probe_cycle),
                 registry_id=_registry_id if trackable else None,
                 on_track_error=_warn_track_failure,
                 # Checked at the write point, after serialization (a streamed value: before its stream starts):
@@ -2757,11 +2863,14 @@ def create_cache_wrapper(
             if outcome.stored and trackable and not outcome.tracked:
                 _track_and_record(cache_key)
 
-            # Record successful cache set
+            if outcome.error is not None:
+                _l2_failed(outcome.error, "cache_set", cache_key, set_start, probe_cycle)
+                return result, envelope
+            if outcome.deferred:
+                return result, envelope  # the write's outcome and `set` sample come when it lands (_send_deferred)
             features.record_success(probe_cycle)
 
-            # A deferred write records its own `set` sample when it lands (_send_deferred).
-            if features.collect_stats and not outcome.deferred:
+            if features.collect_stats:
                 features.record_cache_operation(
                     operation="set",
                     namespace=namespace or "default",
@@ -2778,16 +2887,7 @@ def create_cache_wrapper(
             raise
         except Exception as e:
             # Caching failed but function succeeded - return result anyway
-            set_duration_ms = (time.perf_counter() - set_start) * 1000
-            features.handle_cache_error(
-                error=e,
-                operation="cache_set",
-                cycle=probe_cycle,
-                cache_key=cache_key or "unknown",
-                namespace=namespace or "default",
-                duration_ms=set_duration_ms,
-                serializer="rust",
-            )
+            _l2_failed(e, "cache_set", cache_key, set_start, probe_cycle)
 
         return result, envelope
 
@@ -2969,15 +3069,15 @@ def create_cache_wrapper(
                         )
                         _l1_cache.invalidate(cache_key)
 
-            # Guard clause: the circuit breaker rejected this call (OPEN, or HALF_OPEN
-            # with its probe budget spent) - run the function uncached, as
-            # sync_wrapper does. Not recorded as a failure: a rejection is not one.
+            # The circuit breaker rejected this call (OPEN, or HALF_OPEN with its probe budget
+            # spent): it skips L2 only, as in _sync_call, and is not recorded as a failure.
             # The stats context first, as in _sync_call; the outer finally resets it.
             token = set_current_function_stats(_stats)
             probe_cycle = features.admit()  # None when rejected; 0 is an admission too
             if probe_cycle is None:
                 _log_breaker_rejection(cache_key)
-                return _uncached_result(await func(*args, **kwargs))
+                if _backend is None:
+                    return _uncached_result(await func(*args, **kwargs))
 
             # Initialize backend only when needed (lazy init for performance)
             if _backend is None:
@@ -2988,13 +3088,13 @@ def create_cache_wrapper(
                 except Exception as e:
                     # If Redis connection fails, execute function without caching - RETURN EARLY
                     # This prevents the decorator from breaking the application
-                    missing_tenant = isinstance(e, MissingTenantError)
-                    if missing_tenant:
+                    no_outcome = isinstance(e, (MissingTenantError, LocalCapacityError))
+                    if no_outcome:
                         features.release_probe(probe_cycle)  # not a backend outcome: see sync_wrapper
                     features.handle_cache_error(
                         error=e,
                         operation="client_creation",
-                        count_toward_breaker=not missing_tenant,
+                        count_toward_breaker=not no_outcome,
                         cycle=probe_cycle,
                         cache_key=cache_key or "unknown",
                         namespace=namespace or "default",
@@ -3007,7 +3107,8 @@ def create_cache_wrapper(
             if interop is not None and not interop_checked:
                 ensure_interop_backend_compatible(_backend)
 
-            if _l1_cache and invalidation.listener_start_due(_backend):
+            # Not for a rejected call: starting the listener connects to the backend.
+            if _l1_cache and probe_cycle is not None and invalidation.listener_start_due(_backend):
                 # Connects and subscribes: in an executor thread, and not awaited, so this call never
                 # waits on it. start_listener never raises; concurrent starts give way to the first.
                 asyncio.get_running_loop().run_in_executor(None, invalidation.start_listener, _backend)
@@ -3077,19 +3178,18 @@ def create_cache_wrapper(
     async def _own_trip(
         cache_key: str, args: tuple[Any, ...], kwargs: dict[str, Any], twin_key: str | None
     ) -> tuple[Any, bytes | None]:
-        """An unshared trip for a caller that holds no probe slot: admitted afresh, or run uncached
+        """An unshared trip for a caller that holds no probe slot: admitted afresh, or run without L2
         when the breaker rejects it, as the first admission does."""
         cycle = features.admit()
         if cycle is None:
             _log_breaker_rejection(cache_key)
-            return _uncached_result(await func(*args, **kwargs)), None
         return await _backed_miss_async(cache_key, args, kwargs, cycle, twin_key)
 
     async def _backed_miss_async(
         cache_key: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-        probe_cycle: int,
+        probe_cycle: int | None,
         twin_key: str | None,
     ) -> tuple[Any, bytes | None]:
         """One async backed-mode trip after an L1 miss: L2 read, distributed lock, function, write.
@@ -3098,15 +3198,19 @@ def create_cache_wrapper(
         serialization, or a lock release that failed after the locked work finished; the async L2
         read has no mmap fast path), so a caller that shared this trip can decode its own copy. Runs
         once per concurrent miss on a key in this process (_flights, in _async_call). An invalidation
-        during the trip makes it write nothing (see _stripes).
+        during the trip makes it write nothing (see _stripes). A rejected call (probe_cycle None) and a
+        failed L2 read make no further backend request, the lock included (_miss_without_l2_async).
         """
         assert _backend is not None  # noqa: S101 - async_wrapper resolves it before any trip
         epoch = _stripes.seq  # before the L2 read, as in _backed_miss_sync
+        if probe_cycle is None:
+            return await _miss_without_l2_async(cache_key, args, kwargs, twin_key, epoch)
+        read_failed = False
         # Try to get from Redis cache (always measure time for L2 latency tracking)
         start_time = time.perf_counter()
 
-        # The read paths report a failed read as a miss; the probe tells the two apart, so
-        # the post-lock double-check is skipped only after a clean miss.
+        # An entry that does not decode reads as a miss too; the probe tells the two apart, so the
+        # post-lock double-check is skipped only after a clean miss.
         _l2_read = L2MissProbe()
         try:
             # Route through the operation handler so corrupt/tampered entries inherit
@@ -3159,7 +3263,7 @@ def create_cache_wrapper(
                 # decorator without a configured stale window serves a
                 # stale-labelled mixed-reader hit but owns no revalidation.
                 if _l2_is_stale and _l2_swr_active:
-                    _l2_swr_schedule(cache_key, args, kwargs, is_async=True)
+                    _l2_swr_schedule(cache_key, args, kwargs, is_async=True, cycle=probe_cycle)
 
                 return result, cached_data
 
@@ -3172,16 +3276,10 @@ def create_cache_wrapper(
             # "record and recompute".
             raise
         except Exception as e:
-            # Backend/network error - record but continue to function execution
-            get_duration_ms = (time.perf_counter() - start_time) * 1000
-            features.handle_cache_error(
-                error=e,
-                operation="cache_get",
-                cycle=probe_cycle,
-                cache_key=cache_key or "unknown",
-                namespace=namespace or "default",
-                duration_ms=get_duration_ms,
-            )
+            read_failed = True
+            _l2_failed(e, "cache_get", cache_key, start_time, probe_cycle)
+        if read_failed:
+            return await _miss_without_l2_async(cache_key, args, kwargs, twin_key, epoch)  # as in _backed_miss_sync
 
         # CACHE MISS - Use distributed lock to prevent thundering herd
         # This ensures only one request executes the function while others wait.
@@ -3195,6 +3293,7 @@ def create_cache_wrapper(
         # Check if backend supports distributed locking
         if distributed_lock and supports_locking(_backend):
             func_error: Exception | None = None
+            recheck_failed = False  # the double-check read failed: no write for this call either
             lock_phase = _LockPhase()
             try:
                 # Use backend's async lock protocol
@@ -3208,10 +3307,10 @@ def create_cache_wrapper(
                         logger().warning(
                             f"Failed to acquire lock for {redact_cache_key(cache_key)} after {blocking_timeout}s, checking cache"
                         )
+                        _dc_start = time.perf_counter()
                         try:
                             # Routed through the operation handler: corrupt entries evict (#159),
                             # stale hits skip L1, fresh backfill bounded by fresh_for.
-                            _dc_start = time.perf_counter()
                             cached_result, _dc_stale, _dc_fresh_for = await _l2_double_check(cache_key, args, kwargs)
                             if cached_result is not None:
                                 # Cache was populated while waiting - use it
@@ -3227,6 +3326,8 @@ def create_cache_wrapper(
                             raise
                         except Exception as e:
                             # Cache check failed - fall through to execute function
+                            recheck_failed = True
+                            _l2_failed(e, "cache_get", cache_key, _dc_start, probe_cycle)
                             logger().warning(
                                 f"Cache check after lock timeout failed for {redact_cache_key(cache_key)}, "
                                 f"executing without lock: {redact_error_for_log(e)}"
@@ -3242,8 +3343,8 @@ def create_cache_wrapper(
                         # last write wins.
                         # Routed through the operation handler: corrupt entries evict (#159),
                         # stale hits skip L1, fresh backfill bounded by fresh_for.
+                        _dc_start = time.perf_counter()
                         try:
-                            _dc_start = time.perf_counter()
                             cached_result, _dc_stale, _dc_fresh_for = await _l2_double_check(cache_key, args, kwargs)
                             if cached_result is not None:
                                 # Another request filled the cache while we waited
@@ -3265,6 +3366,8 @@ def create_cache_wrapper(
                             raise
                         except Exception as e:
                             # If double-check fails, continue to execute function
+                            recheck_failed = True
+                            _l2_failed(e, "cache_get", cache_key, _dc_start, probe_cycle)
                             _logger.debug(
                                 "Double-check cache failed after lock acquisition for %s: %s",
                                 redact_cache_key(cache_key),
@@ -3282,9 +3385,12 @@ def create_cache_wrapper(
                     try:
                         result = await func(*args, **kwargs)
                     except Exception as e:
-                        features.release_probe(probe_cycle)  # not a backend outcome (see the sync wrapper)
+                        if not recheck_failed:  # that read's failure was this call's outcome
+                            features.release_probe(probe_cycle)  # not a backend outcome (see the sync wrapper)
                         func_error = e
                     else:
+                        if recheck_failed:
+                            return result, _fill_l1_only(cache_key, result, args, kwargs, twin_key, epoch)
                         # Serialize and cache the result
                         serialized_data = None  # stays None if serialization fails: no envelope to share
                         # `set` times serialization plus the store, as the sync write does: not the
@@ -3299,7 +3405,7 @@ def create_cache_wrapper(
                                 return result, serialized_data
 
                             # Store in Redis with TTL
-                            stored, tracked, l1_until = await _set_l2_async(cache_key, serialized_data)
+                            stored, tracked, l1_until, error = await _set_l2_async(cache_key, serialized_data)
                             set_duration_ms = (time.perf_counter() - set_start) * 1000
 
                             # Also store in L1 cache for fast subsequent access (using serialized bytes),
@@ -3308,7 +3414,9 @@ def create_cache_wrapper(
                             if stored and not tracked:
                                 await _track_and_record_async(cache_key)
 
-                            # Record successful cache set
+                            if error is not None:
+                                _l2_failed(error, "cache_set", cache_key, set_start, probe_cycle)
+                                return result, serialized_data
                             features.record_success(probe_cycle)
 
                             if features.collect_stats:
@@ -3327,18 +3435,7 @@ def create_cache_wrapper(
                             raise
                         except Exception as e:
                             # Caching failed but function succeeded - return result anyway
-                            set_duration_ms = (time.perf_counter() - set_start) * 1000
-                            features.handle_cache_error(
-                                error=e,
-                                operation="cache_set",
-                                cycle=probe_cycle,
-                                cache_key=cache_key or "unknown",
-                                namespace=namespace or "default",
-                                duration_ms=set_duration_ms,
-                                # A value the serializer (or encryption) rejects is not a
-                                # backend failure; the sync write does not count it either.
-                                count_toward_breaker=not isinstance(e, SerializationError),
-                            )
+                            _l2_failed(e, "cache_set", cache_key, set_start, probe_cycle)
 
                         return result, serialized_data
 
@@ -3422,11 +3519,13 @@ def create_cache_wrapper(
             # Write-behind (unlocked path only: the locked path's write must land inside its lock, or
             # waiters re-read before L2 holds the value and recompute). A refusal writes here, as without it.
             deferred_copy = None if _write_behind is None else _DeferredCopy()
-            deferred = deferred_copy is not None and _defer_write(cache_key, twin_key, serialized_data, copy=deferred_copy)
+            deferred = deferred_copy is not None and _defer_write(
+                cache_key, twin_key, serialized_data, copy=deferred_copy, cycle=probe_cycle
+            )
             stored = tracked = False  # a deferred write is not stored yet: the writer tracks it once it lands
-            l1_until = None
+            l1_until = error = None
             if not deferred:
-                stored, tracked, l1_until = await _set_l2_async(cache_key, serialized_data)
+                stored, tracked, l1_until, error = await _set_l2_async(cache_key, serialized_data)
             set_duration_ms = (time.perf_counter() - set_start) * 1000
 
             # Also store in L1 cache for fast subsequent access (using serialized bytes), bounded by the
@@ -3438,10 +3537,14 @@ def create_cache_wrapper(
             if stored and not tracked:
                 await _track_and_record_async(cache_key)
 
-            # Record successful cache set
+            if error is not None:
+                _l2_failed(error, "cache_set", cache_key, set_start, probe_cycle)
+                return result, serialized_data
+            if deferred:
+                return result, serialized_data  # the write's outcome and `set` sample come when it lands (_send_deferred)
             features.record_success(probe_cycle)
 
-            if features.collect_stats and not deferred:
+            if features.collect_stats:
                 features.record_cache_operation(
                     operation="set",
                     namespace=namespace or "default",
@@ -3456,16 +3559,7 @@ def create_cache_wrapper(
             raise
         except Exception as e:
             # Caching failed but function succeeded - return result anyway
-            set_duration_ms = (time.perf_counter() - set_start) * 1000
-            features.handle_cache_error(
-                error=e,
-                operation="cache_set",
-                cycle=probe_cycle,
-                cache_key=cache_key or "unknown",
-                namespace=namespace or "default",
-                duration_ms=set_duration_ms,
-                count_toward_breaker=not isinstance(e, SerializationError),  # as the locked write above
-            )
+            _l2_failed(e, "cache_set", cache_key, set_start, probe_cycle)
 
         return result, serialized_data
 

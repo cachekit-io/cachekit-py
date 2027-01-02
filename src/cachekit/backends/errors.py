@@ -17,8 +17,9 @@ class BackendErrorType(str, Enum):  # noqa: UP042 - StrEnum would change str() o
     """Error classification for circuit breaker decisions.
 
     Inherits from str for JSON serialization and string comparisons.
-    By default the circuit breaker counts every type as a failure; list types in
-    ``CircuitBreakerConfig.excluded_error_types`` to stop them counting.
+    ``@cache`` counts a failed read or write toward its circuit breaker when the type is TRANSIENT,
+    TIMEOUT or UNKNOWN (see ``BackendErrorClassifier``). A standalone ``CircuitBreaker`` counts every
+    type, except those listed in ``CircuitBreakerConfig.excluded_error_types``.
 
     - TRANSIENT: Temporary failure (connection lost, rate limit, server error)
     - PERMANENT: Unfixable error (bad input, client error)
@@ -164,7 +165,21 @@ class BackendError(Exception):
 
     def __repr__(self) -> str:
         """Developer-friendly representation."""
-        return f"BackendError({self.message!r}, error_type={self.error_type.value!r})"
+        return f"{type(self).__name__}({self.message!r}, error_type={self.error_type.value!r})"
+
+
+class LocalCapacityError(BackendError):
+    """This process ran out of its own connections or permits, so the request was never sent.
+
+    Raised for an exhausted connection pool and for a backpressure rejection. It is load in this
+    process, not a fault of the backend, so ``@cache`` never counts it toward the circuit breaker:
+    counted, a burst of concurrent calls would switch caching off at peak load with the backend healthy.
+
+    Example:
+        >>> error = LocalCapacityError("Request queue full", error_type=BackendErrorType.TRANSIENT)
+        >>> isinstance(error, BackendError), error.is_transient
+        (True, True)
+    """
 
 
 class CapabilityNotAvailableError(BackendError):

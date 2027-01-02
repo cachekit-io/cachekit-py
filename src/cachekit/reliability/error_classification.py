@@ -9,7 +9,7 @@ Works with BackendError abstraction for backend-agnostic reliability.
 
 import logging
 
-from cachekit.backends.errors import BackendError, BackendErrorType
+from cachekit.backends.errors import BackendError, BackendErrorType, LocalCapacityError
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,12 @@ class BackendErrorClassifier:
 
         >>> permanent = BackendError("Invalid config", error_type=BackendErrorType.PERMANENT)
         >>> BackendErrorClassifier.is_circuit_breaker_failure(permanent)
+        False
+
+        Running out of this process's own connections or permits is load, not a backend fault:
+
+        >>> exhausted = LocalCapacityError("Connection pool exhausted", error_type=BackendErrorType.TRANSIENT)
+        >>> BackendErrorClassifier.is_circuit_breaker_failure(exhausted)
         False
 
         Non-BackendError exceptions are ignored:
@@ -58,6 +64,10 @@ class BackendErrorClassifier:
             True if the error should count as a circuit breaker failure,
             False if it should be ignored by the circuit breaker
         """
+        # The request never reached the backend, whatever its error_type says
+        if isinstance(error, LocalCapacityError):
+            return False
+
         # Only BackendError with error_type field is supported
         if isinstance(error, BackendError):
             # Transient errors and timeouts should trigger circuit breaker

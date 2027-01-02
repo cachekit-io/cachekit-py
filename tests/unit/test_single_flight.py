@@ -870,8 +870,8 @@ def test_sync_backed_herd_makes_one_trip(waiting: list[int]) -> None:
 
 
 def test_sync_backed_herd_shares_one_trip_while_the_backend_is_down(waiting: list[int]) -> None:
-    """A read that fails reads as a miss and a write that fails still leaves the serialized value, so
-    a herd on a backend that is down still runs the function once and makes one read and one write."""
+    """A failed read still leaves the serialized value to share, so a herd on a backend that is down
+    runs the function once and makes one read. No write follows to a backend that just failed."""
 
     class _Down(_Backend):
         def get(self, key: str) -> bytes | None:
@@ -896,7 +896,7 @@ def test_sync_backed_herd_shares_one_trip_while_the_backend_is_down(waiting: lis
     assert runs == 1
     assert results == [{"x": 1}] * HERD
     assert len({id(r) for r in results}) == HERD
-    assert backend.requests == ["get", "set"]
+    assert backend.requests == ["get"]
 
 
 def _settle_another_trip_first(monkeypatch: pytest.MonkeyPatch, fn: Callable[[int], Any]) -> None:

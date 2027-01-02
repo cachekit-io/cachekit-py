@@ -6,12 +6,12 @@
 
 ## TL;DR
 
-Circuit breaker takes the L2 backend out of the call path after repeated failures. After N failures within 60 s, circuit opens: calls skip the backend and run your function uncached instead of failing, while values already in the in-process L1 cache are still served. Auto-recovers after cooldown. A failure is a backend that cannot be built, such as an auto-detected Redis that is down at the first call, or another failure listed under [Circuit breaker open](../error-codes.md#circuit-breaker-open). An exception raised by the decorated function never counts, sync or async. Read and write errors on a backend that is already built do not currently count toward the breaker.
+Circuit breaker takes the L2 backend out of the call path after repeated failures. After N failures within 60 s, circuit opens: calls skip the backend, and L1 keeps working, so an L1 miss runs your function once and later calls in the same process hit it. Auto-recovers after cooldown. A failure is a backend read or write that fails (a lost connection, a timeout, a 5xx), or a backend that cannot be built, such as an auto-detected Redis that is down at the first call. [Circuit breaker open](../error-codes.md#circuit-breaker-open) lists what counts. An exception raised by the decorated function never counts, sync or async.
 
 ```python notest
 @cache(ttl=300)  # Circuit breaker enabled by default
 def get_data(key):
-    return db.query(key)  # illustrative - if Redis is down at startup, 5 failed connects within 60 s open the circuit
+    return db.query(key)  # illustrative - if Redis goes down, 5 failed calls within 60 s open the circuit
 ```
 
 ---
@@ -31,8 +31,9 @@ def expensive_operation(x):
 result = expensive_operation(1)  # L1 hit or L2 hit or compute
 
 # Backend down: the error is logged and the function runs, app continues
-# Down since startup: nothing is cached, and 5 failed connects within 60 s open the circuit
-# Lost after the first call: the result still goes to L1, and the circuit stays closed
+# 5 failed calls within 60 s open the circuit, and calls stop waiting on the backend
+# Lost after the first call: results still go to L1, before and after the circuit opens
+# Down since startup: nothing is cached until the backend can be built
 result = expensive_operation(2)  # Computed directly instead of raising
 ```
 
@@ -65,7 +66,7 @@ assert live["timeout_seconds"] == 10.0  # recovery_timeout
 | `failure_threshold` | `int` | `5` | Failures within a 60 s rolling window that open the circuit. Successes do not reset the count; older failures stop counting. An int or NumPy integer `>= 1`, not a bool or a float such as `5.0` |
 | `success_threshold` | `int` | `3` | Consecutive successes in HALF_OPEN before it closes. An int or NumPy integer `>= 1`, not a bool or a float such as `5.0` |
 | `recovery_timeout` | `float` | `30.0` | Cooldown in seconds before an OPEN circuit admits a recovery probe (reported as `timeout_seconds`). An int, a float, a `Fraction` or a NumPy integer or float, finite and `> 0`: it also caps a cycle's probe slots at `half_open_requests` per cooldown |
-| `half_open_requests` | `int` | `3` | Probe slots per HALF_OPEN cycle (not a concurrency limit), an int or NumPy integer `>= 1`. Every admitted probe holds one until the cycle ends, cancelled ones included, except a probe whose function raises: it gives its slot back, so more calls than this can reach the backend in one cycle. Must be `>= success_threshold`, or `@cache` raises `ConfigurationError`: every success holds one of a cycle's slots, so a HALF_OPEN cycle could never close |
+| `half_open_requests` | `int` | `3` | Probe slots per HALF_OPEN cycle (not a concurrency limit), an int or NumPy integer `>= 1`. Every admitted probe holds one until the cycle ends, cancelled ones included, except one that ends without a backend outcome (its function raised, or the backend refused the value): it gives its slot back, so more calls than this can reach the backend in one cycle. Must be `>= success_threshold`, or `@cache` raises `ConfigurationError`: every success holds one of a cycle's slots, so a HALF_OPEN cycle could never close |
 
 > [!NOTE]
 > The breaker guards L2 backend calls only: in L1-only mode (`backend=None`, used in the configuration
@@ -87,17 +88,17 @@ assert live["timeout_seconds"] == 10.0  # recovery_timeout
 | State | Behavior | Transition |
 |-------|----------|------------|
 | **CLOSED** | Normal cache operation, count failures | After N failures → OPEN |
-| **OPEN** | Skip the backend: an L1 hit is still served, and an L1 miss runs the function uncached (sync and async). No failure is counted | First call once the cooldown has passed (default 30s after the circuit opened) → HALF_OPEN |
-| **HALF_OPEN** | Each cycle has 3 probe slots (`half_open_requests`); L1 misses that find none free run uncached. L1 hits are served and are neither probes nor successes. Every admitted probe holds its slot until the cycle ends, whether it succeeds, fails or never reports back. Only a probe whose function raises gives it back: it records no outcome and the next call probes in its place, so while the function keeps raising, more than 3 calls in one cycle can reach the backend | 3 successes (`success_threshold`) → CLOSED, any recorded failure → OPEN. While HALF_OPEN, only the outcomes of the current cycle's own probes count: a slow probe from a cycle that ended (another probe failed, or the cycle was restarted), or a call admitted while the circuit was still CLOSED, cannot close or reopen it. If all 3 slots are held and the cycle is still undecided a cooldown after it began (for example, a cancelled async probe never reported back), a fresh cycle of 3 probes starts and any successes already counted are discarded |
+| **OPEN** | Skip the backend only: an L1 hit is still served, and an L1 miss runs the function and stores the result in L1. Concurrent calls for one key in a process still run it once (sync and async). No failure is counted | First call once the cooldown has passed (default 30s after the circuit opened) → HALF_OPEN |
+| **HALF_OPEN** | Each cycle has 3 probe slots (`half_open_requests`); L1 misses that find none free skip the backend, as while OPEN. L1 hits are served and are neither probes nor successes. Every admitted probe holds its slot until the cycle ends, whether it succeeds, fails or never reports back. Only a probe that says nothing about the backend gives it back (its function raised, or its failure is one that does not count): it records no outcome and the next call probes in its place, so while that keeps happening, more than 3 calls in one cycle can reach the backend | 3 successes (`success_threshold`) → CLOSED, any recorded failure → OPEN. While HALF_OPEN, only the outcomes of the current cycle's own probes count: a slow probe from a cycle that ended (another probe failed, or the cycle was restarted), or a call admitted while the circuit was still CLOSED, cannot close or reopen it. If all 3 slots are held and the cycle is still undecided a cooldown after it began (for example, a cancelled async probe never reported back), a fresh cycle of 3 probes starts and any successes already counted are discarded |
 
 **Example scenario**:
 ```
-Pod A starts at 12:00:00 with Redis down (backend selected by REDIS_URL, built on the first call)
-Requests 1-5: each call tries to build the backend, the connect fails, fetch runs uncached;
+Redis goes down at 12:00:00 while Pod A is serving; each request below misses L1
+Requests 1-5: the L2 read fails, fetch runs, the result goes to L1;
              the 5th failure within 60 s OPENS the circuit
-Requests 6-34: Circuit OPEN, fetch runs uncached without trying to connect
+Requests 6-34: Circuit OPEN, fetch runs without contacting Redis, the result goes to L1
 Request 35 (once 30s have passed since the circuit opened): Circuit goes HALF_OPEN, probe 1 of 3
-Requests 35-37: Redis is back, the backend builds, all 3 probes succeed → Circuit CLOSES
+Requests 35-37: Redis is back, all 3 probes succeed → Circuit CLOSES
 Request 38: Normal operation resumes
 ```
 
@@ -105,23 +106,22 @@ Request 38: Normal operation resumes
 
 ## Why You'd Want It
 
-**Production scenario**: Service depends on Redis for caching. Redis is down when the service starts.
+**Production scenario**: Service depends on Redis for caching. Redis stops answering.
 
 **Without circuit breaker**:
 ```
-Every call tries to build the Redis backend and waits for the connect to fail
-(up to the 5 s connect timeout when the host does not answer)
-The function runs uncached; nothing goes to L1
+Every call that misses L1 waits for its Redis read to fail
+(up to the 5 s socket timeout when the host does not answer), then runs the function
 ```
 
 **With circuit breaker**:
 ```
-After 5 failed builds within 60 s: Circuit OPENS
-Calls run the function at once, without trying to connect
+After 5 failed calls within 60 s: Circuit OPENS
+Calls that miss L1 run the function at once, without contacting Redis
 After the cooldown, up to 3 probe calls try Redis again; 3 successes close the circuit
 ```
 
-Once the backend is built, losing Redis later does not open the circuit: a failed read is a miss, a failed write still stores the result in L1, and these errors do not currently count toward the breaker.
+A call whose read fails makes no further backend request: no lock, no second read, no write. Its result still goes to L1, and so does the result of a call whose write fails. With `REDIS_URL` and no `backend=`, the backend is built on the first call. If Redis is down then, each failed build counts too, but until one succeeds nothing goes to L1 and concurrent calls are not shared.
 
 ---
 
@@ -177,11 +177,10 @@ assert problematic_function.get_health_status()["circuit_breaker"]["config"]["ti
 ```python
 @cache(ttl=300)  # 5 minute cache
 def get_data():
-    # Circuit OPEN: L2 is skipped. An L1 hit is still served, but L1 is per process and
-    # expires with the TTL, and nothing is written to it while the circuit is OPEN
-    # (backend errors do not currently count toward the breaker, so an outage alone does not open it)
-    # Result: every L1 miss runs this function, so the database takes close to full load
-    # Solution: size the data source for uncached traffic during an outage
+    # Circuit OPEN: L2 is skipped. L1 is still read and filled, but it is per process and
+    # expires with the TTL, and the distributed lock is skipped with L2
+    # Result: each process runs this function once per key and TTL, where one process used to
+    # Solution: size the data source for that traffic during an outage
     return fetch_data()
 ```
 
@@ -207,7 +206,7 @@ user = get_user(123)  # Backend down: the query runs instead of raising
 def get_config(key):
     return db.get_config(key)  # illustrative - not defined
 
-# No None check for outages: an OPEN circuit runs get_config uncached.
+# No None check for outages: an OPEN circuit still runs get_config on an L1 miss.
 # An exception here comes from get_config itself.
 try:
     config = get_config("feature_flag")
@@ -257,12 +256,15 @@ class CircuitBreaker:
     def call(self, func):
         cycle = self.admit()
         if cycle is None:
-            return uncached(func)  # Rejected: no backend call, not counted as a failure
+            return without_l2(func)  # Rejected: L1 only, no backend call, not counted as a failure
         try:
             result = cached(func)
-        except BackendFailure:  # The function's own exceptions never count
-            self.record_failure(cycle)
-            raise
+        except BackendFailure as failure:  # The function's own exceptions never count
+            if counts(failure):  # TRANSIENT, TIMEOUT or UNKNOWN, and the request left this process
+                self.record_failure(cycle)
+            else:
+                self.release_probe(cycle)
+            return without_l2(func)  # Never raised to the caller (a failed write keeps its result)
         except Exception:
             self.release_probe(cycle)  # The function raised: no outcome, and the next call probes in its place
             raise
@@ -321,8 +323,8 @@ class CircuitBreaker:
 ### Integration with Caching
 ```
 Circuit CLOSED → L1, then L2, then the function, as usual
-Circuit OPEN → L1 is still read (a hit is served); L2 is skipped, so an L1 miss runs the function uncached
-Redis error → Logged: a failed read is a miss, a failed write skips L2 only, and L1 still stores the result (backend errors do not currently count toward the breaker)
+Circuit OPEN → L1 is still read and filled; L2 and the distributed lock are skipped, so an L1 miss runs the function
+Redis error → Logged and counted toward the breaker: after a failed read the call skips L2, a failed write skips L2 only, and L1 still stores the result
 ```
 
 ### Performance Impact
@@ -340,7 +342,7 @@ Redis error → Logged: a failed read is a miss, a failed write skips L2 only, a
 async def fetch(key):  # The distributed lock is async-only: a sync function never takes it
     # L2 miss → Distributed lock acquired (on a lock-capable backend)
     # Usually only one pod calls fetch(); best effort, see distributed-locking.md
-    # If L2 fails → logged; backend errors do not currently count toward the breaker
+    # If the L2 read fails → logged and counted toward the breaker; the lock is skipped too
     # Each pod runs fetch() on its own L1 miss and keeps the result in its L1
     return db.fetch(key)  # illustrative - not defined
 ```
@@ -350,12 +352,16 @@ async def fetch(key):  # The distributed lock is async-only: a sync function nev
 @cache.secure(master_key=secret_key, ttl=300)  # Both features enabled
 def fetch_sensitive(key):
     # Encryption happens before L2 write; an encryption failure skips the write and never counts toward the breaker
-    # If L2 fails → logged; the result still goes to L1; backend errors do not currently count toward the breaker
+    # If L2 fails → logged and counted toward the breaker; the result still goes to L1, as ciphertext
     # A decrypt/integrity failure on read never counts toward the breaker.
     # Fail-open (default): it is a cache miss and the function runs.
     # fail_closed=True: an authentication failure raises DecryptionAuthenticationError
     return db.fetch(key)  # illustrative - not defined
 ```
+
+**Circuit Breaker + Write-Behind**: with `write_behind=True`, a miss whose write was deferred reports its outcome when that write lands. A failed deferred write counts, so a backend that serves reads and fails writes still opens the circuit. Writes already queued when the circuit opens are still sent. See [Write-Behind](write-behind.md).
+
+**Circuit Breaker + Stale-While-Revalidate**: a stale hit is a successful read. If the background write that follows it fails, that failure counts on its own.
 
 ---
 
@@ -390,10 +396,10 @@ print(f"Failures: {health['circuit_breaker']['failure_count']}")
 ## Troubleshooting
 
 **Q: Circuit breaker keeps opening**
-A: Raise `failure_threshold` or `recovery_timeout`, and look in the logs for the failures that count (listed under [Circuit breaker open](../error-codes.md#circuit-breaker-open)). The usual one is a Redis that is unreachable when the backend is first built. The function raising never counts, and read and write errors on a built backend do not currently count.
+A: Raise `failure_threshold` or `recovery_timeout`, and look in the logs for the failures that count (listed under [Circuit breaker open](../error-codes.md#circuit-breaker-open)). The usual ones are an unreachable Redis and requests that time out. The function raising never counts, and neither does a full connection pool or a value the backend refuses.
 
 **Q: My function runs on every call while the circuit is OPEN**
-A: That's the OPEN state: calls skip L2 and run your function, and nothing new is written to L1; only values already in L1 are still served. Once the cooldown has passed, the circuit admits probe calls again and closes after 3 successful probes.
+A: While the circuit is OPEN, L1 is the only cache. With L1 on, your function runs once per key, process and TTL. It runs on every call if L1 is off, if the result is too large for L1, if a sync function streams Arrow values to the File backend, or if the backend was never built. Once the cooldown has passed, the circuit admits probe calls again and closes after 3 successful probes.
 
 **Q: Want to disable circuit breaker for testing**
 A: Pass `circuit_breaker=CircuitBreakerConfig(enabled=False)`.

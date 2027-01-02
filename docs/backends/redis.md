@@ -103,7 +103,7 @@ When the decorator resolves Redis from `CACHEKIT_REDIS_URL` / `REDIS_URL` (no `b
 1. **Network dependency**: Every L2 operation requires a network round-trip. Use L1 cache to mitigate (enabled by default).
 2. **Redis instance required**: Unlike FileBackend, RedisBackend requires a running Redis server.
 3. **No TTL inspection**: The base RedisBackend does not expose remaining TTL on cached keys.
-4. **Connection pool exhaustion**: When all `connection_pool_size` connections (default 50) are in use, an operation waits up to `socket_timeout` for one to be released. If none is released in time, the operation fails with a `BackendError` and the decorator treats it as a cache miss. Async decorated calls run their L2 operations on the default executor's threads (at most 32), which share one pool. Raise the size via config or `CACHEKIT_CONNECTION_POOL_SIZE` if more threads than that share one backend.
+4. **Connection pool exhaustion**: When all `connection_pool_size` connections (default 50) are in use, an operation waits up to `socket_timeout` for one to be released. If none is released in time, the operation fails with a `LocalCapacityError` (a `BackendError`): the decorated function runs, its result goes to L1, and the failure does not count toward the circuit breaker. Async decorated calls run their L2 operations on the default executor's threads (at most 32), which share one pool. Raise the size via config or `CACHEKIT_CONNECTION_POOL_SIZE` if more threads than that share one backend.
 
 ## See Also
 

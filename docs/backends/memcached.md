@@ -104,12 +104,12 @@ Each server gets a pool of up to `max_pool_size` connections (default 10). Every
 checks out its own connection, so threads sharing one backend never share a socket.
 
 - **The pool does not wait.** An operation that would need connection `max_pool_size + 1`
-  to one server, in one process, raises a TRANSIENT `BackendError` at once. pymemcache does
+  to one server, in one process, raises a TRANSIENT `LocalCapacityError`
+  (a `BackendError`) at once. pymemcache does
   not mark the server failed, and later operations succeed once connections are returned.
-  Under `@cache` it is handled like any backend error: a failed read is a miss and the
-  function runs, and a failed write skips L2 only. Backend errors do not currently count
-  toward the [circuit breaker](../features/circuit-breaker.md#integration-with-caching), so
-  pool exhaustion does not open it. Set `max_pool_size` at or above the number of threads
+  Under `@cache` the function runs and its result still goes to L1. Pool exhaustion is load in
+  this process, not a fault of the server, so unlike other TRANSIENT errors it does not count
+  toward the [circuit breaker](../features/circuit-breaker.md#integration-with-caching). Set `max_pool_size` at or above the number of threads
   that can hit one server at the same time.
 - **Server recovery is not race-free.** pymemcache does not lock its server-failover state.
   While a failed server is being retried, concurrent operations on it can raise a spurious

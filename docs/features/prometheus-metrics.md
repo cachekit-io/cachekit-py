@@ -213,11 +213,11 @@ other operations, so this is an operation-success rate, not a hit rate.
 ```
 
 For a miss-rate proxy, watch cache writes: `operation="set"` is recorded when a miss
-writes back. It counts write attempts: a failed backend write is logged, not raised, so it
-still records `success="True"`. Only a write that `write_behind=True` actually deferred records
-`success="False"` when it fails. A write-behind miss written on the caller's thread (see the
-`set` rows under [Histograms](#histograms-latency-and-size)) records `success="True"` like any
-other. Treat it as a proxy, not an exact miss count.
+writes back. A miss that writes nothing to the backend records none: its read failed
+(`operation="cache_get"`, `success="False"`), its write failed (`operation="cache_set"`,
+`success="False"`), or the circuit breaker is open. A write that `write_behind=True` deferred is the
+exception: if it fails it records `operation="set"` with `success="False"`. Treat it as a proxy, not
+an exact miss count.
 
 ```promql
 # Cache-write rate as a miss-rate proxy (see caveats above)

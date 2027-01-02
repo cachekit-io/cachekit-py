@@ -193,9 +193,9 @@ class TestSyncCallShape:
         def fn(x: int) -> int:
             return x * 2
 
-        saas.fail_reads = True  # a failed read is treated as a miss, so the write still goes out
+        saas.fail_reads = True  # no write follows to a backend that just failed this call
         shape = gate.run_sync(lambda: fn(1))
-        assert shape == Shape(blocking=["GET", "PUT"])
+        assert shape == Shape(blocking=["GET"])
 
     def test_cold_miss_write_behind(self, backend: CachekitIOBackend, gate: _Gate) -> None:
         @cache(backend=backend, ttl=60, write_behind=True)
@@ -207,7 +207,7 @@ class TestSyncCallShape:
 
 
 class TestAsyncCallShape:
-    """Async decorators: a miss takes the SaaS lock, re-reads only if it had to wait or its read failed, and releases in the background."""
+    """Async decorators: a miss takes the SaaS lock, re-reads only if it had to wait, and releases in the background."""
 
     async def test_cold_miss(self, backend: CachekitIOBackend, gate: _Gate) -> None:
         @cache(backend=backend, ttl=60)
@@ -423,13 +423,13 @@ class TestAsyncCallShape:
         async def fn(x: int) -> int:
             return x * 2
 
-        saas.fail_reads = True  # a failed read is treated as a miss, and is read again once the lock is won
+        saas.fail_reads = True  # no lock, re-read or write follows to a backend that just failed this call
         shape = await gate.run_async(fn(1))
-        assert shape == Shape(blocking=["GET", "POST /lock", "GET", "PUT"], background=["DELETE /lock"])
+        assert shape == Shape(blocking=["GET"])
 
     async def test_failed_read_of_a_live_entry(self, backend: CachekitIOBackend, gate: _Gate, saas: _FakeSaaS) -> None:
-        """The primary read fails on an entry that is still live, and the first lock POST wins. The post-lock
-        read is the only retry, so it still runs and serves the entry: no recompute, no PUT."""
+        """The read fails on an entry that is still live: it is not retried, as on the sync path. The function
+        runs, and the entry is left as it is."""
         calls: list[int] = []
 
         @cache(backend=backend, ttl=60, l1_enabled=False)
@@ -440,10 +440,10 @@ class TestAsyncCallShape:
         await gate.run_async(fn(1))
         saas.fail_next_reads = 1
         shape = await gate.run_async(fn(1))
-        assert shape == Shape(blocking=["GET", "POST /lock", "GET"], background=["DELETE /lock"])
-        assert calls == [1]
+        assert shape == Shape(blocking=["GET"])
+        assert calls == [1, 1]
 
-    async def test_failed_read_of_a_live_entry_outlived_by_its_caller(
+    async def test_background_release_outlived_by_its_caller(
         self, backend: CachekitIOBackend, gate: _Gate, saas: _FakeSaaS
     ) -> None:
         """The caller is still running when the lock release arrives, and for several settles after: a loaded
@@ -453,9 +453,6 @@ class TestAsyncCallShape:
         async def fn(x: int) -> int:
             return x * 2
 
-        await gate.run_async(fn(1))
-        saas.fail_next_reads = 1
-
         async def late_caller() -> int:
             value = await fn(1)
             await gate.arrival("DELETE /lock")
@@ -464,7 +461,7 @@ class TestAsyncCallShape:
             return value
 
         shape = await gate.run_async(late_caller())
-        assert shape == Shape(blocking=["GET", "POST /lock", "GET"], background=["DELETE /lock"])
+        assert shape == Shape(blocking=["GET", "POST /lock", "PUT"], background=["DELETE /lock"])
 
     @pytest.mark.parametrize("in_helper", [False, True], ids=["in-the-call", "in-a-helper-that-lives-on"])
     async def test_a_bounded_wait_on_the_release_reads_as_blocking(
@@ -519,12 +516,10 @@ class TestAsyncCallShape:
         async def fn(x: int) -> int:
             return x * 2
 
-        await gate.run_async(fn(1))
         monkeypatch.setattr(CachekitIOBackend, "_delete_lock_sync", delete_and_signal)
         monkeypatch.setattr(CachekitIOBackend, "acquire_fill_lock", wait_for_the_release)
-        saas.fail_next_reads = 1
         shape = await gate.run_async(fn(1))
-        assert shape == Shape(blocking=["GET", "POST /lock", "GET", "DELETE /lock"])
+        assert shape == Shape(blocking=["GET", "POST /lock", "PUT", "DELETE /lock"])
 
     async def test_any_timer_while_the_release_is_held_reads_as_blocking(
         self, backend: CachekitIOBackend, gate: _Gate, saas: _FakeSaaS
@@ -537,8 +532,6 @@ class TestAsyncCallShape:
         async def fn(x: int) -> int:
             return x * 2
 
-        await gate.run_async(fn(1))
-        saas.fail_next_reads = 1
         fired = asyncio.Event()
 
         async def background() -> None:
@@ -554,4 +547,4 @@ class TestAsyncCallShape:
             return value
 
         shape = await gate.run_async(caller())
-        assert shape == Shape(blocking=["GET", "POST /lock", "GET", "DELETE /lock"])
+        assert shape == Shape(blocking=["GET", "POST /lock", "PUT", "DELETE /lock"])

@@ -116,7 +116,7 @@ def get_user_data(user_id: int) -> dict:
     # Same process again: L1 hit, no network round trip
     # Different pod: L2 hit from Redis (one network round trip)
     # Redis down: errors are logged and the function runs, doesn't crash
-    # Circuit breaker open: L1 hits still served; a miss runs the function and returns its result
+    # Circuit breaker open: L2 is skipped; L1 is still read and filled, and a miss runs the function
     # Multiple pods calling simultaneously: each pod computes once (sync functions take no
     # distributed lock; use an async function on a lock-capable backend for cross-pod protection)
     return fetch_user_from_db(user_id)
@@ -206,8 +206,8 @@ def compute(x):
 @cache(ttl=300)  # Circuit breaker enabled by default
 def fetch_data(key):
     # Redis is down → errors are logged and the function runs
-    # Down from the start → after N failed connects the circuit opens: calls stop trying Redis
-    # Circuit open → L2 is skipped: L1 hits still served, a miss runs the function
+    # After N failed calls the circuit opens: calls stop waiting on Redis
+    # Circuit open → L2 is skipped: L1 is still read and filled, a miss runs the function
     # Caller gets the function's result either way, app stays up
     return db.query(key)
 ```
@@ -511,7 +511,7 @@ A: cachekit is in beta ahead of 1.0. It's used in production by early adopters, 
 A: Yes. Works with any framework (FastAPI, Django, Flask, etc). Metrics integrate with Prometheus/Grafana.
 
 **Q: What if Redis goes down?**
-A: The app keeps working. Redis errors are logged, and your function runs and returns its result. If Redis was down when the backend was first built, nothing is cached and repeated failures open the circuit breaker, so calls stop waiting on Redis. If Redis goes away later, L1 still caches results in-process. While the breaker is open, L1 hits are still served and a miss runs the function.
+A: The app keeps working. Redis errors are logged, and your function runs and returns its result. If Redis was down when the backend was first built, nothing is cached and repeated failures open the circuit breaker, so calls stop waiting on Redis. If Redis goes away later, the failures open the breaker too, and L1 still caches results in-process, before and after it opens.
 
 **Q: Can I use my own backend?**
 A: Yes. Six built-in backends (Redis, CacheKit Cloud, File, Memcached, Google Cloud Storage, S3) or implement the BaseBackend protocol (~100 LOC) for custom storage.

@@ -136,10 +136,10 @@ class TestAsyncCallShape:
         assert shape == Shape(blocking=["GET", "SET NX", "SET NX", "GET"], background=["EVALSHA"])
         assert calls == 1
 
-    async def test_failed_read_keeps_the_double_check(
+    async def test_failed_read_makes_no_further_request(
         self, backend: PerRequestRedisBackend, gate: CallShapeGate, client: _GatedRedis
     ) -> None:
-        """A failed read reports a miss, but the entry may be live: the post-lock read is its only retry."""
+        """No lock, re-read or write follows to a backend that just failed this call."""
 
         @cache(backend=backend, ttl=60)
         async def fn(x: int) -> int:
@@ -147,7 +147,7 @@ class TestAsyncCallShape:
 
         client.fail_next_reads = 1
         shape = await gate.run_async(fn(1))
-        assert shape == Shape(blocking=["GET", "SET NX", "GET", "PIPELINE SET,SADD,EXPIRE"], background=["EVALSHA"])
+        assert shape == Shape(blocking=["GET"])
 
     async def test_acquire_lock_still_awaits_its_release(self, backend: PerRequestRedisBackend, gate: CallShapeGate) -> None:
         """The LockableBackend protocol's lock is unchanged: its release is done when the ``async with`` exits."""

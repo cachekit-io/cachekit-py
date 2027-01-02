@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import socket
 
-from cachekit.backends.errors import BackendError, BackendErrorType
+from cachekit.backends.errors import BackendError, BackendErrorType, LocalCapacityError
 
 
 def is_pool_exhausted(exc: BaseException) -> bool:
@@ -87,9 +87,9 @@ def classify_memcached_error(
             key=key,
         )
 
-    # Transient — connection pool exhausted: load, not a fault, but it counts toward the circuit breaker like one.
+    # Connection pool exhausted: load in this process, not a fault of the server.
     if is_pool_exhausted(exc):
-        return BackendError(
+        return LocalCapacityError(
             message=f"Memcached connection pool exhausted during {operation}: raise max_pool_size",
             error_type=BackendErrorType.TRANSIENT,
             original_exception=exc,

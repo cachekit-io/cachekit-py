@@ -11,11 +11,11 @@
 <details>
 <summary><strong>Circuit Breaker Errors</strong></summary>
 
-**Issue**: Circuit breaker is open and calls run uncached
+**Issue**: Circuit breaker is open and calls skip L2
 
 **What it means**:
-- Five failures within a 60-second rolling window (five is the default [`failure_threshold`](features/circuit-breaker.md); successes do not reset the count, and older failures stop counting): a failure to create the backend client, or another failure listed under [Circuit breaker open](error-codes.md#circuit-breaker-open). Exceptions raised by the decorated function itself never count. A return value that fails to serialize or encrypt for the cache write does not count. A cached entry that fails to deserialize or decrypt does not count under either policy: fail-open (the default) evicts it and recomputes, and with `fail_closed=True` an authentication failure raises and keeps the entry. Backend read and write failures do not currently count
-- Calls to this function that miss L1 run uncached until the breaker recovers (L1 hits are still served): after the cooldown (30 seconds by default) it goes HALF_OPEN and probes, then closes after three successes or reopens on a counted failure
+- Five failures within a 60-second rolling window (five is the default [`failure_threshold`](features/circuit-breaker.md); successes do not reset the count, and older failures stop counting): a backend read or write that failed (connection error, timeout, CacheKit Cloud 429 or 5xx), or a failure to create the backend client. The full list is under [Circuit breaker open](error-codes.md#circuit-breaker-open). Exceptions raised by the decorated function itself never count. A return value that fails to serialize or encrypt for the cache write does not count. A cached entry that fails to deserialize or decrypt does not count under either policy: fail-open (the default) evicts it and recomputes, and with `fail_closed=True` an authentication failure raises and keeps the entry
+- Calls to this function skip L2 until the breaker recovers (L1 is still read and filled): after the cooldown (30 seconds by default) it goes HALF_OPEN and probes, then closes after three successes or reopens on a counted failure
 
 **Solutions**:
 
@@ -33,8 +33,8 @@ export CACHEKIT_REDIS_URL=redis://localhost:6379/0
 ```
 
 3. **Let the breaker recover** — no restart is needed:
-- After the cooldown (`recovery_timeout`, 30 seconds by default) it goes HALF_OPEN with three probe slots (a probe whose function raises hands its slot to the next call, so while it keeps raising, more than three calls can probe in one cycle); three successes close it, and a counted failure reopens it for another cooldown
-- While open, sync and async functions with an L2 backend still serve L1 hits and run without caching on an L1 miss (L1-only mode, `backend=None`, never consults the breaker) — see [Circuit breaker open](error-codes.md#circuit-breaker-open)
+- After the cooldown (`recovery_timeout`, 30 seconds by default) it goes HALF_OPEN with three probe slots (a probe that says nothing about the backend, such as one whose function raises, hands its slot to the next call, so more than three calls can probe in one cycle); three successes close it, and a counted failure reopens it for another cooldown
+- While open, sync and async functions with an L2 backend still read and fill L1, and run on an L1 miss (L1-only mode, `backend=None`, never consults the breaker) — see [Circuit breaker open](error-codes.md#circuit-breaker-open)
 
 4. **Increase timeout if network is slow** (both default to 5.0 seconds):
 ```bash
@@ -114,7 +114,7 @@ def get_user(user_id: int) -> dict:
 
 **Issue**: Redis connection timeout or refused
 
-`@cache` does not raise these: it logs the failure and runs the function. They only occur with a backend configured (or for `@cache.secure`, `encryption=True` and `interop=`, which fall back to localhost Redis; an `interop=` decorator that reaches it raises `ConfigurationError` instead, see [Interop Mode](features/interop-mode.md)); with nothing configured, a plaintext `@cache` is L1-only and connects to nothing. If Redis was unreachable when the backend was first built (the `Connection refused` line below comes from that first ping), nothing is cached, the failure counts toward the circuit breaker, and the next call tries again. If Redis went away later, the result is still stored in L1. The log line names a `BackendError` wrapping one of these redis-py errors (see [Connection Errors](error-codes.md#connection-errors)):
+`@cache` does not raise these: it logs the failure and runs the function. They only occur with a backend configured (or for `@cache.secure`, `encryption=True` and `interop=`, which fall back to localhost Redis; an `interop=` decorator that reaches it raises `ConfigurationError` instead, see [Interop Mode](features/interop-mode.md)); with nothing configured, a plaintext `@cache` is L1-only and connects to nothing. If Redis was unreachable when the backend was first built (the `Connection refused` line below comes from that first ping), nothing is cached, the failure counts toward the circuit breaker, and the next call tries again. If Redis went away later, the result is still stored in L1, and the failure counts toward the breaker too. The log line names a `BackendError` wrapping one of these redis-py errors (see [Connection Errors](error-codes.md#connection-errors)):
 ```
 Error 111 connecting to localhost:6379. Connection refused.
 Timeout connecting to server
@@ -295,7 +295,7 @@ def expensive_query(id):
     return fetch(id)
 ```
 
-2. **Sync calls do not retry a rate-limited request** — the function runs, its result is still stored in L1, and the failure does not count toward the circuit breaker. Async calls do not retry it either: a 429 on the lock request ends the lock wait, and the function runs without the lock (see [CacheKit Cloud HTTP Errors](error-codes.md#cachekit-cloud-http-errors)). If you're hitting 429 consistently, reduce request concurrency or upgrade your plan.
+2. **Sync calls do not retry a rate-limited request** — the function runs, its result is still stored in L1, and the failure counts toward the circuit breaker. Async calls do not retry it either: a 429 on the lock request ends the lock wait, and the function runs without the lock (see [CacheKit Cloud HTTP Errors](error-codes.md#cachekit-cloud-http-errors)). If you're hitting 429 consistently, reduce request concurrency or upgrade your plan.
 
 3. **Check your current usage** in the dashboard at [dash.cachekit.io](https://dash.cachekit.io).
 
@@ -357,7 +357,7 @@ curl -o /dev/null -s -w "Connect: %{time_connect}s  Total: %{time_total}s\n" \
     https://api.cachekit.io/healthz
 ```
 
-4. **A timeout does not fail the call**: the request is logged, the function runs, and its result is still stored in L1. Timeouts do not count toward the circuit breaker. A timed-out async lock request ends the lock wait at once (see [CacheKit Cloud HTTP Errors](error-codes.md#cachekit-cloud-http-errors)).
+4. **A timeout does not fail the call**: the request is logged, the function runs, and its result is still stored in L1. A timed-out read or write counts toward the circuit breaker, so a backend that stays slow is skipped after five of them within 60 s. A timed-out async lock request ends the lock wait at once (see [CacheKit Cloud HTTP Errors](error-codes.md#cachekit-cloud-http-errors)).
 
 </details>
 
