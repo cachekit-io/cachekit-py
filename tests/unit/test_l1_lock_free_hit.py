@@ -22,7 +22,7 @@ import threading
 import time
 import weakref
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import Any
 
@@ -770,6 +770,205 @@ def _assert_records_consistent(oc: ObjectCache) -> None:
 
 def _sized(value: _Sized) -> int:
     return object_cache._estimate_object_size(value)
+
+
+class _HoldLock:
+    """An RLock stand-in that runs on_release after each outermost release, and counts the holds."""
+
+    def __init__(self, on_release: Callable[[], None] = lambda: None) -> None:
+        self._lock, self._depth = threading.RLock(), 0
+        self.on_release, self.holds = on_release, 0
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+        self._depth += 1
+
+    def __exit__(self, *exc: object) -> None:
+        self._depth -= 1
+        outermost = self._depth == 0
+        self._lock.release()
+        if outermost:
+            self.holds += 1
+            self.on_release()
+
+
+def _records(oc: ObjectCache) -> Counter[Any]:
+    """Every deadline and recency record the cache has filed."""
+    s = oc._state
+    return Counter([*s.expiry, *s.old_expiry, *s.filed, *s.old_filed, *s.refiled, *s.old_refiled])
+
+
+@pytest.mark.unit
+class TestMakingRoomInBatches:
+    """A store that must look at many records to make room looks at one batch per lock hold, and the
+    entry that goes is still the one a single hold would have picked."""
+
+    N = 320
+    BATCH = 64
+
+    @pytest.fixture(autouse=True)
+    def _batches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(object_cache, "_EXPIRE_BATCH", self.BATCH)
+        monkeypatch.setattr(object_cache, "_REFILE_BATCH", self.BATCH)
+
+    @pytest.fixture
+    def clock(self) -> Iterator[Callable[[float], None]]:
+        """A clock that advances on every read, as the OS clock does; call it to skip ahead."""
+        ticks, skipped = itertools.count(), [0.0]
+        shared_clock.fake = lambda: 1000.0 + skipped[0] + next(ticks) * 1e-6
+
+        def skip(seconds: float) -> None:
+            skipped[0] += seconds
+
+        yield skip
+        shared_clock.fake = None
+
+    @pytest.fixture(autouse=True)
+    def _patch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+
+    def _lock(self, oc: ObjectCache, lock: _HoldLock) -> None:
+        """Give oc this lock until the test ends: the at-fork hook visits every live cache, and needs a real one."""
+        self._monkeypatch.setattr(oc._state, "lock", lock)
+
+    def _watch_holds(self, oc: ObjectCache) -> list[int]:
+        """Per lock hold from here on, how many records it took out or re-filed."""
+        before, changed = [_records(oc)], []
+
+        def measure() -> None:
+            now = _records(oc)
+            changed.append((before[0] - now).total())
+            before[0] = now
+
+        self._lock(oc, _HoldLock(measure))
+        return changed
+
+    @pytest.mark.parametrize("batch", [1, BATCH])
+    def test_the_true_oldest_goes_when_more_entries_were_read_than_a_batch_holds(
+        self, monkeypatch: pytest.MonkeyPatch, clock: Callable[[float], None], batch: int
+    ) -> None:
+        monkeypatch.setattr(object_cache, "_REFILE_BATCH", batch)
+        oc, memo = _memo_cache(max_entries=self.N)
+        reference: OrderedDict[str, None] = OrderedDict()
+        for i in range(self.N):
+            _put(oc, str(i), i)
+            reference[str(i)] = None
+        order = random.Random(14886)
+        stored = itertools.count(self.N)
+        for _ in range(3):  # the later rounds start from records a round re-filed
+            reads = order.sample(list(reference), self.N)
+            for k in reads:
+                assert _hit(memo, k) is not _MISS
+                reference.move_to_end(k)
+            for _ in range(20):
+                k = str(next(stored))
+                _put(oc, k, k)
+                reference.popitem(last=False)
+                reference[k] = None
+                assert set(oc._state.store) == {f"key:{key}" for key in reference}
+        _assert_records_consistent(oc)
+
+    def test_no_hold_refiles_more_than_a_batch_of_read_entries(self, clock: Callable[[float], None]) -> None:
+        oc, memo = _memo_cache(max_entries=self.N)
+        for i in range(self.N):
+            _put(oc, str(i), i)
+        for i in range(self.N):
+            assert _hit(memo, str(i)) == i
+        changed = self._watch_holds(oc)
+        _put(oc, "new", "n")
+        assert sum(changed) >= self.N  # every entry was read since its store, so every record is looked at
+        assert max(changed) <= self.BATCH + 1  # and the evicted entry's own record
+        assert (oc.size, oc.peek("key:0")[0], oc.peek("key:1")[0]) == (self.N, False, True)
+
+    @pytest.mark.parametrize("with_memo", [True, False], ids=["memo", "no-memo"])
+    def test_no_store_removes_more_than_a_batch_of_expired_entries(
+        self, clock: Callable[[float], None], with_memo: bool
+    ) -> None:
+        """Nor does it evict a live entry, the LRU head here, while expired ones are left."""
+        oc = _memo_cache(max_entries=self.N)[0] if with_memo else ObjectCache(max_entries=self.N)
+        oc.put("live-head", "live", ttl=3600)
+        for i in range(self.N - 1):
+            oc.put(f"expired:{i}", i, ttl=10)
+        clock(10)
+        changed = self._watch_holds(oc)
+        sizes = [oc.size]
+        for i in range(self.N - 1):
+            oc.put(f"new:{i}", i, ttl=3600)
+            sizes.append(oc.size)
+            assert oc.peek("live-head") == (True, "live")
+        assert max(changed) <= self.BATCH + 1
+        assert max(a - b for a, b in itertools.pairwise(sizes)) < self.BATCH
+        assert [k for k in oc._state.store if k.startswith("expired")] == []
+        assert oc.size == self.N  # every new entry fitted in the room the expired ones left
+
+    def test_dead_due_records_are_dropped_a_batch_per_hold_before_a_live_entry_goes(
+        self, clock: Callable[[float], None]
+    ) -> None:
+        """Refreshed entries leave their old deadlines behind; once those pass, they hide the expired entry behind them."""
+        oc = ObjectCache(max_entries=self.N)
+        for i in range(self.N - 1):
+            oc.put(f"refreshed:{i}", i, ttl=10)
+        oc.put("expired", "x", ttl=11)
+        for i in range(self.N - 1):
+            version = oc.get_with_swr(f"refreshed:{i}", 10)[3]
+            assert oc.complete_refresh(f"refreshed:{i}", version, i, 3600)
+        clock(11)
+        changed = self._watch_holds(oc)
+        oc.put("new", "n", ttl=3600)
+        assert sum(changed) >= self.N
+        assert max(changed) <= self.BATCH + 1
+        assert (oc.peek("expired")[0], oc.size) == (False, self.N)  # it went, and no live entry did
+
+    def test_a_refresh_that_grows_its_value_makes_room_a_batch_per_hold(self, clock: Callable[[float], None]) -> None:
+        size = _sized(_Sized(1000))
+        oc, memo = _memo_cache(max_entries=None, max_size_bytes=self.N * size)
+        for i in range(self.N):
+            _put(oc, str(i), _Sized(1000))
+        version = oc.get_with_swr("key:0", 3600)[3]
+        for i in range(self.N):
+            assert _hit(memo, str(i)) is not _MISS
+        changed = self._watch_holds(oc)
+        assert oc.complete_refresh("key:0", version, _Sized(1500), 3600)
+        assert max(changed) <= self.BATCH + 1
+        assert oc.size_bytes <= self.N * size
+        assert (oc.peek("key:0")[0], oc.peek("key:1")[0], oc.peek("key:2")[0]) == (True, False, True)
+
+    @pytest.mark.parametrize("remove", ["delete", "clear"])
+    def test_an_invalidation_between_two_holds_drops_the_store(self, clock: Callable[[float], None], remove: str) -> None:
+        oc, memo = _memo_cache(max_entries=self.N)
+        for i in range(self.N):
+            _put(oc, str(i), i)
+        for i in range(self.N):
+            assert _hit(memo, str(i)) == i
+        epoch = oc.invalidation_epoch
+
+        def invalidate() -> None:
+            lock.on_release = lambda: None
+            oc.delete("new") if remove == "delete" else oc.clear()
+
+        lock = _HoldLock(invalidate)
+        self._lock(oc, lock)
+        oc.put("new", "read before the invalidation", 3600, epoch=epoch)
+        assert lock.holds > 2  # the store's first hold, the invalidation's, and the store's next
+        assert oc.peek("new") == (False, None)
+        _assert_records_consistent(oc)
+
+    def test_hits_that_race_an_eviction_do_not_keep_it_going(self, clock: Callable[[float], None]) -> None:
+        """Every entry is read again after each hold; the store still ends, within two looks per entry."""
+        oc, memo = _memo_cache(max_entries=self.N)
+        for i in range(self.N):
+            _put(oc, str(i), i)
+
+        def read_all() -> None:
+            for i in range(self.N):
+                _hit(memo, str(i))
+
+        read_all()
+        lock = _HoldLock(read_all)
+        self._lock(oc, lock)
+        _put(oc, "new", "n")
+        assert lock.holds <= 2 * self.N // self.BATCH + 1
+        assert (len(oc._state.store), _hit(memo, "new")) == (self.N, "n")
 
 
 # ------------------------------------------------------------------------------------------------
