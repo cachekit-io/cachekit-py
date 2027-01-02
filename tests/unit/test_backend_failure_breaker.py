@@ -14,6 +14,7 @@ import gc
 import inspect
 import threading
 import time
+import tracemalloc
 import weakref
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -38,7 +39,7 @@ from cachekit.backends.redis import RedisBackend
 from cachekit.backends.redis.error_handler import classify_redis_error
 from cachekit.backends.redis.provider import PerRequestRedisBackend
 from cachekit.cache_handler import BackendCallError, StandardCacheHandler
-from cachekit.config.nested import BackpressureConfig
+from cachekit.config.nested import BackpressureConfig, L1CacheConfig
 from cachekit.config.nested import CircuitBreakerConfig as NestedCircuitBreakerConfig
 from cachekit.l1_cache import get_l1_cache
 from cachekit.reliability.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitState
@@ -629,6 +630,33 @@ class TestRealBackends:
                 for future in [pool.submit(call) for _ in range(10)]:
                     future.result(10)
         assert runs == [1]
+
+    @pytest.mark.parametrize("l1_enabled", [True, False], ids=["l1", "no-l1"])
+    async def test_large_streamed_value_is_not_buffered_whole(self, request, tmp_path, is_async, l1_enabled, live_breakers):
+        """Streaming exists to keep a large value out of memory. OPEN, it is given up past L1's largest entry."""
+        if is_async:
+            pytest.skip("an async write never streams: it is buffered whatever the breaker state")
+        pa = pytest.importorskip("pyarrow")
+        data = _incompressible()
+        table = pa.table({"x": pa.array([data[i : i + 1024] for i in range(0, 1024 * 1024, 1024)])})
+        fn, runs = _decorate(
+            request,
+            is_async,
+            FileBackend(FileBackendConfig(cache_dir=tmp_path)),
+            body=lambda x: table,
+            serializer="arrow",
+            l1=L1CacheConfig(enabled=l1_enabled, max_size_mb=1),  # so an entry holds at most 128 KiB
+        )
+        _trip(live_breakers[0])
+        fn(0)  # imports and one-time state
+        tracemalloc.start()
+        try:
+            assert fn(1) is table
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 512 * 1024
+        assert runs == [0, 1]
 
     async def test_no_breaker(self, request, is_async):
         """With the breaker off, a failed read still ends the call's backend requests and fills L1."""

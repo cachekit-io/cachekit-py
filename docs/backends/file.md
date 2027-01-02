@@ -101,6 +101,9 @@ with no encryption. Reads also need a synchronous cached function, and map `retu
 AES-256-GCM needs the whole ciphertext to produce/verify its auth tag, so the secure path
 stays on buffered `set()`/`get()`. Streamed values also intentionally skip the L1 in-memory
 cache — holding a multi-GB envelope in-process would defeat the point.
+While the [circuit breaker](../features/circuit-breaker.md) is open, or when the read failed, there is nothing
+to stream to: a value that fits in one L1 entry (an eighth of the L1 budget) then goes to L1, and a larger
+one is never buffered whole.
 
 Other backends (Redis, CacheKit Cloud, Memcached) fall back transparently to buffered
 `set(bytes)` with no behaviour change.

@@ -1613,7 +1613,7 @@ class CacheSerializationHandler:
             and self._is_cachekit_arrow()
         )
 
-    def write_serialized_to(self, sink: BinaryIO, data: Any) -> None:
+    def write_serialized_to(self, sink: BinaryIO, data: Any, max_bytes: int | None = None) -> None:
         """Streaming twin of :meth:`serialize_data`: write the SAME envelope bytes into
         ``sink`` without ever materializing the payload in memory.
 
@@ -1625,11 +1625,12 @@ class CacheSerializationHandler:
 
         The L2 oversized-entry ceiling (``max_value_size``, issue #163) is enforced
         incrementally mid-stream instead of on the finished blob — same limit, same ValueError,
-        but an over-limit stream aborts early instead of materializing first.
+        but an over-limit stream aborts early instead of materializing first. ``max_bytes`` is a
+        lower limit for this call.
 
         Raises:
             TypeError: If data is not a DataFrame or dict of arrays
-            ValueError: If the envelope would exceed max_value_size
+            ValueError: If the envelope would exceed max_value_size or max_bytes
             SerializationError: If Arrow serialization fails
         """
         from cachekit.serializers.arrow_serializer import ArrowSerializer  # already loaded on the arrow path
@@ -1643,7 +1644,8 @@ class CacheSerializationHandler:
         metadata = serializer.serialization_metadata()
         prefix = self._frame_prefix(metadata.to_dict())
         sink.write(prefix)
-        budget = get_settings().max_value_size - len(prefix)
+        limit = get_settings().max_value_size
+        budget = (limit if max_bytes is None else min(limit, max_bytes)) - len(prefix)
         serializer.serialize_to_sink(data, sink, max_bytes=budget)
 
     def deserialize_l1(

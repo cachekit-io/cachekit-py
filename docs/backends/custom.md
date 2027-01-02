@@ -118,7 +118,7 @@ class HTTPBackend:
             raise BackendError("HTTP credentials refused", error_type=BackendErrorType.AUTHENTICATION)
         if response.status_code == 429 or response.status_code >= 500:
             raise BackendError("HTTP server error", error_type=BackendErrorType.TRANSIENT)
-        if response.status_code >= 400 and response.status_code != 404:
+        if not response.is_success and response.status_code != 404:
             raise BackendError("HTTP request refused", error_type=BackendErrorType.PERMANENT)
         return response
 

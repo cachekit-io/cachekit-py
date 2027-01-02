@@ -6,6 +6,7 @@ import contextvars
 import copy
 import functools
 import inspect
+import io
 import logging
 import math
 import os
@@ -46,6 +47,7 @@ from ..cache_handler import (
     supports_fill_lock,
     supports_key_tracking,
     supports_locking,
+    supports_streaming_write,
     supports_swr,
     supports_ttl_inspection,
     warn_ttl_refresh_unsupported,
@@ -61,7 +63,7 @@ from ..interop import (
     validate_interop_config,
 )
 from ..key_generator import CacheKeyGenerator
-from ..l1_cache import DEFAULT_L1_TTL_SECONDS, get_l1_cache
+from ..l1_cache import DEFAULT_L1_TTL_SECONDS, MAX_ENTRY_SHARE, get_l1_cache
 from ..object_cache import ObjectCache, ScopedEpochStripes
 from ..reliability import BackendErrorClassifier, CircuitBreakerConfig
 from ..serializers import SERIALIZER_REGISTRY
@@ -2638,15 +2640,32 @@ def create_cache_wrapper(
         return _backed_miss_sync(cache_key, args, kwargs, cycle, twin_key)
 
     def _fill_l1_only(
-        cache_key: str, result: Any, args: tuple[Any, ...], kwargs: dict[str, Any], twin_key: str | None, epoch: int
+        cache_key: str,
+        result: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        twin_key: str | None,
+        epoch: int,
+        *,
+        streams: bool = False,
     ) -> bytes | None:
         """A miss's store when the call makes no L2 write: serialize, put in L1, and return the envelope
         for the callers sharing the trip. Serialization errors behave as on the store path: a value
-        interop refuses and a keyring fault raise, anything else is logged and the value is not cached."""
+        interop refuses and a keyring fault raise, anything else is logged and the value is not cached.
+
+        streams: the store path would stream this value to the backend, which never holds it whole in
+        memory. It is serialized the same way here, and given up once it passes the largest entry L1 takes
+        (L1 on or off), so an outage does not make a worker buffer a value of any size."""
         started = time.perf_counter()
         envelope: bytes | None = None
         try:
-            envelope = operation_handler.serialization_handler.serialize_data(result, args, kwargs, cache_key=cache_key)
+            if streams:
+                l1_bytes = _l1_budget_mb * 1024 * 1024 if _l1_cache is None else _l1_cache.max_memory_bytes
+                sink = io.BytesIO()
+                serialization_handler.write_serialized_to(sink, result, int(l1_bytes * MAX_ENTRY_SHARE))
+                envelope = sink.getvalue()
+            else:
+                envelope = serialization_handler.serialize_data(result, args, kwargs, cache_key=cache_key)
             _put_l1(cache_key, envelope, ttl, twin=twin_key, epoch=epoch)
         except (InteropError, KeyringConfigurationError):
             raise
@@ -2667,11 +2686,16 @@ def create_cache_wrapper(
     ) -> tuple[Any, bytes | None]:
         """The rest of a sync trip that makes no more backend requests: the breaker rejected the call, or
         its L2 read failed. Runs the function and fills L1. It holds no probe slot and records no breaker
-        outcome. A value the store path would stream is buffered here: there is no backend to stream it to,
-        and L1 and the callers sharing the trip need its bytes. L1 refuses one too large for its budget."""
+        outcome."""
         _stats.record_miss()
         result = func(*args, **kwargs)
-        return result, _fill_l1_only(cache_key, result, args, kwargs, twin_key, epoch)
+        streams = (
+            _stale_ttl is None
+            and serialization_handler.supports_streaming_write()
+            and _backend is not None
+            and supports_streaming_write(_backend)
+        )
+        return result, _fill_l1_only(cache_key, result, args, kwargs, twin_key, epoch, streams=streams)
 
     async def _miss_without_l2_async(
         cache_key: str, args: tuple[Any, ...], kwargs: dict[str, Any], twin_key: str | None, epoch: int

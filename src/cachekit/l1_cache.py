@@ -43,7 +43,7 @@ _SWEEP_BATCH = 128
 # a quarter of L1 (under an eighth to make room, plus the last whole entry, itself at most an
 # eighth), and the share is far above what ordinary values take. Internal calibration, not a
 # setting; cachekit-ts uses the same share.
-_MAX_ENTRY_SHARE = 1 / 8
+MAX_ENTRY_SHARE = 1 / 8
 
 logger = logging.getLogger(__name__)
 
@@ -360,11 +360,11 @@ class L1Cache:
         # Estimate size
         size = self._estimate_size(value)
 
-        # Reject entries above the per-entry share (_MAX_ENTRY_SHARE). Above the whole budget one
+        # Reject entries above the per-entry share (MAX_ENTRY_SHARE). Above the whole budget one
         # would also push L1 permanently over its limit (a multi-GB DataFrame envelope is a direct
         # OOM vector). We only decline to mirror the value in L1. If a smaller entry for this key
         # was cached, drop it so L1 stops serving the stale value.
-        max_entry_bytes = self.max_memory_bytes * _MAX_ENTRY_SHARE
+        max_entry_bytes = self.max_memory_bytes * MAX_ENTRY_SHARE
         if size > max_entry_bytes:
             self._on_current_state(_L1State.remove, key)
             logger.debug(
