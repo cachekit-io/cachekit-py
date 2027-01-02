@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1](https://github.com/cachekit-io/cachekit-py/compare/v0.27.0...v0.27.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cachekitio:** bound the writer's L1 copy by the PUT Fresh-For; 90-day TTL range (LAB-12090) ([#695](https://github.com/cachekit-io/cachekit-py/issues/695)) ([06379ca](https://github.com/cachekit-io/cachekit-py/commit/06379ca941f309a1b65369289edeb45d525a5d62))
+
 ## [0.27.0](https://github.com/cachekit-io/cachekit-py/compare/v0.26.0...v0.27.0) (2026-12-06)
 
 
