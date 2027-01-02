@@ -507,7 +507,7 @@ result = process_numpy_data()
 
 ### Using OrjsonSerializer (JSON-Optimized)
 
-Use OrjsonSerializer for JSON-heavy workloads and APIs. Requires the `[json]` extra: `pip install 'cachekit[json]'` (or `uv add 'cachekit[json]'`).
+Use OrjsonSerializer for JSON-heavy workloads and APIs. Requires the `[json]` extra: `pip install 'cachekit[json]'` (or `uv add 'cachekit[json]'`), which installs [meteorjson, a maintained fork of orjson](serializers/orjson.md).
 
 ```python notest
 from cachekit import cache
@@ -575,7 +575,7 @@ The `serializer` parameter accepts:
 
 # By instance (for configuration)
 @cache(serializer=ArrowSerializer(return_format="polars"), backend=None)
-@cache(serializer=OrjsonSerializer(option=orjson.OPT_SORT_KEYS), backend=None)
+@cache(serializer=OrjsonSerializer(option=meteorjson.OPT_SORT_KEYS), backend=None)  # import meteorjson
 
 # No parameter = default StandardSerializer
 @cache(ttl=3600, backend=None)  # Uses StandardSerializer automatically

@@ -82,7 +82,7 @@ def test_encryption_overhead_json(master_key, record_property):
 
     Use case: API responses, webhooks, session data with PII.
     """
-    pytest.importorskip("orjson")  # the [json] extra
+    pytest.importorskip("meteorjson")  # the [json] extra
     from cachekit.serializers import OrjsonSerializer
 
     # API response with sensitive data

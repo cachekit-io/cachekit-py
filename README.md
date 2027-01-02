@@ -482,7 +482,7 @@ the 3.15+ wheel is `abi3t`, so it installs on 3.15t without a Rust toolchain
 ([with a recent pip or uv](docs/free-threading.md#cpython-315-one-abi3t-wheel)). **3.14t is tested
 but has no wheel** (it builds from source). Free-threaded builds are not
 officially supported yet — blocked upstream on
-orjson (no free-threaded wheels) and hiredis (re-enables the GIL on import;
+meteorjson (the `[json]` extra; no free-threaded wheels) and hiredis (re-enables the GIL on import;
 cachekit loads redis-py only for its Redis backend, and keeps hiredis out there,
 so redis-py uses its pure-Python parser). See
 [measured performance results](docs/free-threading.md#measured-performance) and the

@@ -28,11 +28,11 @@ from cachekit import cache
 from cachekit.serializers.base import SerializationFormat, SerializationMetadata
 
 # The [json] and [data] extras: absent under the test-only dependency group.
-orjson = pytest.importorskip("orjson")
+meteorjson = pytest.importorskip("meteorjson")
 pd = pytest.importorskip("pandas")
 pytest.importorskip("pyarrow")
 
-from cachekit.serializers import ArrowSerializer, AutoSerializer, OrjsonSerializer  # noqa: E402  (needs orjson)
+from cachekit.serializers import ArrowSerializer, AutoSerializer, OrjsonSerializer  # noqa: E402  (needs meteorjson)
 from cachekit.serializers.standard_serializer import StandardSerializer  # noqa: E402
 
 
@@ -141,7 +141,7 @@ class TestOrjsonSerializerDocClaims:
         """serializer-guide.md:88-90 + 200 - bytes must raise TypeError with helpful message."""
         serializer = OrjsonSerializer()
 
-        with pytest.raises((TypeError, orjson.JSONEncodeError)):
+        with pytest.raises((TypeError, meteorjson.JSONEncodeError)):
             serializer.serialize({"binary": b"data"})
 
     def test_orjson_sorted_keys_default(self):
@@ -171,14 +171,14 @@ class TestOrjsonSerializerDocClaims:
         """serializer-guide.md:167-183 - Option flags must work."""
         # Default (sorted keys)
         serializer_default = OrjsonSerializer()
-        assert serializer_default.option == orjson.OPT_SORT_KEYS
+        assert serializer_default.option == meteorjson.OPT_SORT_KEYS
 
         # Custom option
-        serializer_custom = OrjsonSerializer(option=orjson.OPT_INDENT_2)
-        assert serializer_custom.option == orjson.OPT_INDENT_2
+        serializer_custom = OrjsonSerializer(option=meteorjson.OPT_INDENT_2)
+        assert serializer_custom.option == meteorjson.OPT_INDENT_2
 
         # Combined options
-        combined = orjson.OPT_SORT_KEYS | orjson.OPT_NAIVE_UTC
+        combined = meteorjson.OPT_SORT_KEYS | meteorjson.OPT_NAIVE_UTC
         serializer_multi = OrjsonSerializer(option=combined)
         assert serializer_multi.option == combined
 
@@ -406,7 +406,7 @@ class TestSerializerDecisionMatrix:
 
         # Orjson rejects bytes (JSON doesn't support binary)
         orjson_ser = OrjsonSerializer()
-        with pytest.raises((TypeError, orjson.JSONEncodeError)):
+        with pytest.raises((TypeError, meteorjson.JSONEncodeError)):
             orjson_ser.serialize(data_with_bytes)
 
         # Arrow accepts dict but converts to columnar format
@@ -473,14 +473,14 @@ class TestSerializerGuideExamples:
 
     def test_orjson_configuration_example(self):
         """serializer-guide.md:167-183 - Orjson configuration options must work."""
-        import orjson
+        import meteorjson
 
         # Default
         serializer1 = OrjsonSerializer()
-        assert serializer1.option == orjson.OPT_SORT_KEYS
+        assert serializer1.option == meteorjson.OPT_SORT_KEYS
 
         # Pretty-printed
-        serializer2 = OrjsonSerializer(option=orjson.OPT_INDENT_2)
+        serializer2 = OrjsonSerializer(option=meteorjson.OPT_INDENT_2)
         data = {"key": "value"}
         serialized, _ = serializer2.serialize(data)
 

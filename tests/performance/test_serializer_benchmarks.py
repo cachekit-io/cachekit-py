@@ -85,7 +85,7 @@ def auto_serializer() -> AutoSerializer:
 @pytest.fixture(scope="module")
 def orjson_serializer():
     """Create OrjsonSerializer instance."""
-    pytest.importorskip("orjson")  # the [json] extra
+    pytest.importorskip("meteorjson")  # the [json] extra
     from cachekit.serializers import OrjsonSerializer
 
     return OrjsonSerializer()

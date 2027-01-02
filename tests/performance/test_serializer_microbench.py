@@ -15,9 +15,9 @@ import pytest
 # The [data] and [json] extras.
 pd = pytest.importorskip("pandas")
 pytest.importorskip("pyarrow")
-pytest.importorskip("orjson")
+pytest.importorskip("meteorjson")
 
-from cachekit.serializers import ArrowSerializer, OrjsonSerializer  # noqa: E402  (needs pyarrow, orjson)
+from cachekit.serializers import ArrowSerializer, OrjsonSerializer  # noqa: E402  (needs pyarrow, meteorjson)
 
 
 @pytest.fixture(autouse=True)

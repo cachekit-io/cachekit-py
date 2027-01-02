@@ -59,7 +59,7 @@ TOP_LEVEL_KEYS = {
 SDK_SERIALIZER_CLASSES: dict[str, tuple[str, str | None]] = {
     "ArrowSerializer": ("cachekit.serializers.arrow_serializer", "pyarrow"),
     "AutoSerializer": ("cachekit.serializers.auto_serializer", None),
-    "OrjsonSerializer": ("cachekit.serializers.orjson_serializer", "orjson"),
+    "OrjsonSerializer": ("cachekit.serializers.orjson_serializer", "meteorjson"),
     "StandardSerializer": ("cachekit.serializers.standard_serializer", None),
 }
 TEST_SERIALIZER_CLASSES: dict[str, type] = {"auto": type("auto", (StandardSerializer,), {})}

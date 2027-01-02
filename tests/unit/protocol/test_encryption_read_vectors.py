@@ -42,7 +42,7 @@ SEALED = {vector["name"]: vector for vector in FIXTURE["vectors"]}
 SEALED_READ_VALUES = {"standard_serializer_default": {"user_id": 42, "name": "cachekit", "active": True}}
 # The cachekit-py serializer each decrypted_container reader names, and the optional package it needs (the
 # free-threaded lane installs neither); the other readers are not cachekit-py's.
-CONTAINER_SERIALIZERS = {"arrow_checksummed": ("arrow", "pyarrow"), "orjson_checksummed": ("orjson", "orjson")}
+CONTAINER_SERIALIZERS = {"arrow_checksummed": ("arrow", "pyarrow"), "orjson_checksummed": ("orjson", "meteorjson")}
 CONTAINER_READERS = {
     "container_envelope_to_plain_reader": "plain_msgpack",
     "container_trailing_byte_to_interop_reader": "interop",

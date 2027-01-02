@@ -19,7 +19,7 @@ Each serializer integrates transparently with the `@cache` decorator. You can co
 | [EncryptionWrapper](encryption.md) | Adds encrypt/decrypt | Zero-knowledge caching: `@cache.secure(master_key=..., serializer=...)` wraps StandardSerializer, OrjsonSerializer or ArrowSerializer (not AutoSerializer, which picks its decoder by inspecting the bytes) and is not itself a `serializer=` value; may support a HIPAA/PCI DSS scope-reduction argument ([details](../features/zero-knowledge-encryption.md#compliance-implications)) |
 | [Custom Serializers](custom.md) | Varies | Specialized data types not covered above |
 
-> **OrjsonSerializer** requires the `[json]` extra: `pip install 'cachekit[json]'` (or `uv add 'cachekit[json]'`).
+> **OrjsonSerializer** requires the `[json]` extra: `pip install 'cachekit[json]'` (or `uv add 'cachekit[json]'`), which installs [meteorjson, a maintained fork of orjson](orjson.md).
 
 For caching Pydantic models, see [Caching Pydantic Models](pydantic.md).
 

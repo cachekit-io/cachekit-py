@@ -2,9 +2,9 @@
 
 # OrjsonSerializer
 
-**JSON-optimized serializer** — Fast JSON serialization powered by Rust (orjson library). Ideal for JSON-heavy workloads and API response caching.
+**JSON-optimized serializer** — Fast JSON serialization powered by Rust (the meteorjson library, a maintained fork of orjson). Ideal for JSON-heavy workloads and API response caching.
 
-**Requires the `[json]` extra** — orjson is an optional dependency:
+**Requires the `[json]` extra** — it installs [meteorjson](https://pypi.org/project/meteorjson/), an optional dependency:
 
 ```bash
 pip install 'cachekit[json]'
@@ -12,7 +12,16 @@ pip install 'cachekit[json]'
 uv add 'cachekit[json]'
 ```
 
-Without orjson installed, `get_serializer("orjson")` raises `ImportError: orjson is not installed. OrjsonSerializer requires the [json] extra: pip install 'cachekit[json]'`.
+Without meteorjson installed, `get_serializer("orjson")` raises `ImportError: meteorjson is not installed. OrjsonSerializer requires the [json] extra: pip install 'cachekit[json]'`.
+
+> [!NOTE]
+> **The extra installs meteorjson, not orjson.** [meteorjson](https://github.com/trailofbits/meteorjson) is Trail of Bits' patched fork of orjson 3.13.0. orjson has published advisories and no fixed release ([GHSA-x24x-6cph-g679](https://github.com/advisories/GHSA-x24x-6cph-g679), [GHSA-gxwc-9pfr-x84p](https://github.com/advisories/GHSA-gxwc-9pfr-x84p), [GHSA-8w9h-qcf8-jg86](https://github.com/advisories/GHSA-8w9h-qcf8-jg86), [GHSA-xx49-6mph-j9xm](https://github.com/advisories/GHSA-xx49-6mph-j9xm)). cachekit never falls back to an installed orjson.
+>
+> - **Nothing to change in your cache configuration.** `serializer="orjson"`, `OrjsonSerializer` and the cache keys keep their names, and entries written with orjson still read back.
+> - **If you pass `option=`,** write `import meteorjson` and `meteorjson.OPT_*`. The flags have the same names and values.
+> - **If your own code imports orjson,** list it in your own dependencies: `cachekit[json]` no longer installs it.
+> - **One value is written differently:** a `datetime.time` with 10,000 to 99,999 microseconds. orjson dropped a zero (`01:02:03.05` became `"01:02:03.50000"`); meteorjson writes `"01:02:03.050000"`. An entry orjson wrote keeps the old string until it expires.
+> - **Support ends on 2027-05-31.** Trail of Bits maintains meteorjson until that date.
 
 ## Overview
 
@@ -24,7 +33,7 @@ Without orjson installed, `get_serializer("orjson")` raises `ImportError: orjson
 - When human-readable format matters
 
 **Performance characteristics:**
-- Encoding: orjson, a Rust JSON library. The [Performance Guide](../performance.md#not-measured-here) publishes no timing for it against stdlib json or MessagePack
+- Encoding: meteorjson, a Rust JSON library. The [Performance Guide](../performance.md#not-measured-here) publishes no timing for it against stdlib json or MessagePack
 - Memory overhead: Low
 - Network overhead: JSON format (larger than msgpack, but human-readable)
 
@@ -69,24 +78,24 @@ response = get_api_response("/users/123")  # Cache hit: fast retrieval
 
 ## Configuration Options
 
-OrjsonSerializer supports orjson option flags for customization:
+OrjsonSerializer supports meteorjson option flags for customization:
 
 ```python
-import orjson
+import meteorjson
 from cachekit.serializers import OrjsonSerializer
 
 # Default: sorted keys for deterministic output (OPT_SORT_KEYS)
 serializer = OrjsonSerializer()
 
 # Pretty-printed JSON (debugging only - larger output)
-serializer_debug = OrjsonSerializer(option=orjson.OPT_INDENT_2)
+serializer_debug = OrjsonSerializer(option=meteorjson.OPT_INDENT_2)
 
 # Treat naive datetime as UTC
-serializer_utc = OrjsonSerializer(option=orjson.OPT_NAIVE_UTC)
+serializer_utc = OrjsonSerializer(option=meteorjson.OPT_NAIVE_UTC)
 
 # Combine multiple options
 serializer_multi = OrjsonSerializer(
-    option=orjson.OPT_SORT_KEYS | orjson.OPT_NAIVE_UTC
+    option=meteorjson.OPT_SORT_KEYS | meteorjson.OPT_NAIVE_UTC
 )
 ```
 
@@ -131,7 +140,7 @@ except TypeError as e:
 
 This table compares formats, not speed:
 
-| Metric | orjson | msgpack+LZ4 | Note |
+| Metric | OrjsonSerializer | msgpack+LZ4 | Note |
 |--------|--------|-------------|------|
 | Output size | Usually larger | Usually smaller | msgpack+LZ4 is compressed binary; small payloads can differ |
 | Human-readable | Yes ✅ | No ❌ | JSON is text |

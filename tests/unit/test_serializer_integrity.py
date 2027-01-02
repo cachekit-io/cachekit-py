@@ -14,7 +14,7 @@ import pytest
 from cachekit.serializers import AutoSerializer
 from cachekit.serializers.base import SerializationError
 
-_HAS_ORJSON = importlib.util.find_spec("orjson") is not None
+_HAS_ORJSON = importlib.util.find_spec("meteorjson") is not None
 _HAS_ARROW = all(importlib.util.find_spec(package) is not None for package in ("pandas", "pyarrow"))
 
 if _HAS_ORJSON:
@@ -385,9 +385,9 @@ class TestIntegrityPerformance:
         data, _ = serializer.serialize(original)
 
         # Checksum overhead is exactly 8 bytes
-        import orjson
+        import meteorjson
 
-        raw_json_size = len(orjson.dumps(original, option=orjson.OPT_SORT_KEYS))
+        raw_json_size = len(meteorjson.dumps(original, option=meteorjson.OPT_SORT_KEYS))
         envelope_size = len(data)
         overhead = envelope_size - raw_json_size
 

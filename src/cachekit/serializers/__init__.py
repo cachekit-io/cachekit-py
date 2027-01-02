@@ -46,12 +46,12 @@ def _get_arrow_serializer() -> type:
     return _ArrowSerializer
 
 
-# Lazy import for optional OrjsonSerializer (requires orjson from [json] extra)
+# Lazy import for optional OrjsonSerializer (requires meteorjson from [json] extra)
 _OrjsonSerializer: type | None = None
 
 
 def _get_orjson_serializer() -> type:
-    """Lazy-load OrjsonSerializer. Raises ImportError if orjson not installed."""
+    """Lazy-load OrjsonSerializer. Raises ImportError if meteorjson not installed."""
     global _OrjsonSerializer
     if _OrjsonSerializer is None:
         from .orjson_serializer import OrjsonSerializer
@@ -80,7 +80,7 @@ SERIALIZER_REGISTRY = {
     "default": StandardSerializer,  # Language-agnostic MessagePack for multi-language caches
     "std": StandardSerializer,  # Explicit StandardSerializer alias
     "arrow": None,  # Lazy-loaded: requires pyarrow from [data] extra
-    "orjson": None,  # Lazy-loaded: requires orjson from [json] extra
+    "orjson": None,  # Lazy-loaded: requires meteorjson from [json] extra
     "encrypted": EncryptionWrapper,  # StandardSerializer + AES-256-GCM encryption
 }
 
@@ -201,7 +201,7 @@ def get_serializer_info() -> dict[str, dict[str, Any]]:
             if hasattr(instance, "get_info"):
                 info[name].update(instance.get_info())  # type: ignore[attr-defined]
         except ImportError as e:
-            # Optional serializer whose backing dependency (pyarrow / orjson) is absent.
+            # Optional serializer whose backing dependency (pyarrow / meteorjson) is absent.
             optional_modules = {
                 "arrow": ("ArrowSerializer", "cachekit.serializers.arrow_serializer"),
                 "orjson": ("OrjsonSerializer", "cachekit.serializers.orjson_serializer"),

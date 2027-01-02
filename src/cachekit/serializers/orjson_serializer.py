@@ -1,6 +1,7 @@
-"""OrjsonSerializer - High-performance JSON serialization with orjson.
+"""OrjsonSerializer - High-performance JSON serialization with meteorjson, a maintained fork of orjson.
 
-This module provides fast JSON serialization using the orjson library (Rust-powered).
+This module provides fast JSON serialization using the meteorjson library (Rust-powered), which keeps
+orjson 3.13.0's API. The serializer keeps its name: "orjson" is part of its cache keys and stored metadata.
 Optimized for JSON-friendly data (dicts, lists, strings, numbers, booleans, None).
 
 Integrity Protection:
@@ -14,11 +15,14 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
-# Required dependency: orjson (fail-fast with install hint when the [json] extra is absent)
+# Required dependency: meteorjson (fail-fast with install hint when the [json] extra is absent). No fallback to orjson:
+# it has published advisories and no fixed release (GHSA-x24x-6cph-g679).
 try:
-    import orjson
+    import meteorjson
 except ImportError as e:  # pragma: no cover - only reachable without the [json] extra (behavior tested via subprocess)
-    raise ImportError("orjson is not installed. OrjsonSerializer requires the [json] extra: pip install 'cachekit[json]'") from e
+    raise ImportError(
+        "meteorjson is not installed. OrjsonSerializer requires the [json] extra: pip install 'cachekit[json]'"
+    ) from e
 
 import xxhash
 
@@ -26,13 +30,13 @@ from .base import SerializationError, SerializationFormat, SerializationMetadata
 
 
 class OrjsonSerializer:
-    """High-performance JSON serialization using orjson with xxHash3-64 integrity protection.
+    """High-performance JSON serialization using meteorjson with xxHash3-64 integrity protection.
 
     Implements SerializerProtocol via structural subtyping (PEP 544).
     No inheritance required - protocol compliance validated at runtime.
 
     Features:
-    - Rust-powered JSON encoding (orjson)
+    - Rust-powered JSON encoding (meteorjson)
     - Compact output (no whitespace)
     - Automatic datetime/UUID serialization
     - Streaming support for large objects
@@ -83,11 +87,11 @@ class OrjsonSerializer:
     # container it decodes after decryption.
     cross_sdk_compatible: ClassVar[bool] = True
 
-    def __init__(self, option: int = orjson.OPT_SORT_KEYS, enable_integrity_checking: bool = True):
+    def __init__(self, option: int = meteorjson.OPT_SORT_KEYS, enable_integrity_checking: bool = True):
         """Initialize OrjsonSerializer.
 
         Args:
-            option: orjson serialization options (bitwise OR of orjson.OPT_* flags)
+            option: meteorjson serialization options (bitwise OR of meteorjson.OPT_* flags)
                 Default: OPT_SORT_KEYS for deterministic output
                 Common options:
                 - OPT_SORT_KEYS: Sort dictionary keys (reproducible output)
@@ -101,7 +105,7 @@ class OrjsonSerializer:
         Examples:
             >>> serializer = OrjsonSerializer()  # Default: integrity ON
             >>> serializer_fast = OrjsonSerializer(enable_integrity_checking=False)  # Speed-first
-            >>> serializer_multi = OrjsonSerializer(option=orjson.OPT_SORT_KEYS | orjson.OPT_NAIVE_UTC)
+            >>> serializer_multi = OrjsonSerializer(option=meteorjson.OPT_SORT_KEYS | meteorjson.OPT_NAIVE_UTC)
         """
         self.option = option
         self.enable_integrity_checking = enable_integrity_checking
@@ -133,7 +137,7 @@ class OrjsonSerializer:
         """
         try:
             # Serialize to JSON bytes
-            json_data = orjson.dumps(obj, option=self.option)
+            json_data = meteorjson.dumps(obj, option=self.option)
 
             # Conditionally add integrity protection
             if self.enable_integrity_checking:
@@ -182,19 +186,19 @@ class OrjsonSerializer:
             >>> result == {"test": 123}
             True
         """
-        # No bytes() copy of unwrap's zero-copy memoryview, and no slice copy of the JSON in it: orjson and xxhash
+        # No bytes() copy of unwrap's zero-copy memoryview, and no slice copy of the JSON in it: meteorjson and xxhash
         # read buffers. A mutable one is snapshotted, so the checksum and the decode judge the same bytes. bytes
         # skips the call, which costs more than the copy it saves on a small value.
         if type(data) is not bytes:
             data = immutable_buffer(data)
         try:
             if self.enable_integrity_checking:
-                return orjson.loads(self._verified_json(data))
+                return meteorjson.loads(self._verified_json(data))
             # No integrity checking - deserialize directly
             # This handles both: data written with integrity=False AND backward compatible reads
             # If data has checksum but we're not validating, just try to parse as JSON
-            return orjson.loads(data)
-        except ValueError as e:  # orjson.JSONDecodeError is one
+            return meteorjson.loads(data)
+        except ValueError as e:  # meteorjson.JSONDecodeError is one
             raise SerializationError(f"Failed to deserialize JSON data: {e}") from e
 
     @staticmethod
@@ -218,7 +222,7 @@ class OrjsonSerializer:
     def _deserialize_keeping(self, data: bytes | memoryview, metadata: SerializationMetadata) -> tuple[Any, VerifiedPayload]:
         """What :meth:`deserialize` returns when integrity checking is on, plus the JSON its checksum verified, for
         the caller to keep and decode later without the checksum (:meth:`_deserialize_verified`). Every entry this
-        serializer writes is that envelope, whatever its header (orjson reads none), so it never returns None. The
+        serializer writes is that envelope, whatever its header (meteorjson reads none), so it never returns None. The
         kept JSON is the one copy of the payload a hit makes. Call it only for an integrity-on serializer. Raises
         SerializationError as deserialize does then.
 
@@ -236,6 +240,6 @@ class OrjsonSerializer:
         """Decode JSON a decode in this process already verified (:meth:`_deserialize_keeping`), without the
         checksum. Raises SerializationError as deserialize does."""
         try:
-            return orjson.loads(json_data)
-        except ValueError as e:  # orjson.JSONDecodeError is one
+            return meteorjson.loads(json_data)
+        except ValueError as e:  # meteorjson.JSONDecodeError is one
             raise SerializationError(f"Failed to deserialize JSON data: {e}") from e
